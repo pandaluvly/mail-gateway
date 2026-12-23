@@ -1,0 +1,32 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python3 -m unittest discover -v
+      - name: Image starts, is healthy and refuses calls without a key
+        run: |
+          docker build -t mail-gateway:ci .
+          key=$(python3 -m mailgw.newkey doc '*' 2>hash.txt)
+          echo "::add-mask::$key"
+          docker run -d --name gw -p 127.0.0.1:8791:8791 -e "MAILBOX_CI=ci@example.com:fake" -e "API_KEY_CI=$(cat hash.txt)" mail-gateway:ci
+          for i in $(seq 20); do curl -fsS http://127.0.0.1:8791/healthz && break; sleep 1; done
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8791/v1/hop)" = 401
+          MG_URL=http://127.0.0.1:8791 MG_API_KEY=$key python3 tools/mgw hop | grep ci@example.com
+          test "$(docker exec gw id -un)" = nobody
