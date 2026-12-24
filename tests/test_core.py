@@ -4,6 +4,7 @@ import email
 import email.policy
 import json
 import re
+import time
 import unittest
 
 from mailgw import core as m
@@ -113,23 +114,56 @@ class MailDoc(unittest.TestCase):
         self.call("tim", 'báo giá" OR ALL')
         self.assertIn('báo giá" OR ALL'.encode(), [x[2] for x in Fake.log if x[0] == "SEARCH"])
 
-    def test_che_mail_bao_mat(self):
-        cases = [("Your verification code", "x"), ("493021 is your Foo code", "x"), ("Thông báo", "Mã xác minh của bạn: 1234"),
-                 ("Reset your password", "x"), ("Đặt lại mật khẩu", "x"), ("Hi", "Mã OTP 99"), ("Hi", "Your code: 123 456"),
-                 ("Hi", "veri\u200bfication code 1")]
-        for subject, body in cases:
-            Fake.mails = {b"11": (raw(subject, body), b"23-Dec-2026 01:00:00 +0000", b"")}
-            for r in (self.call("moi")["mail"][0], self.call("doc", "a", "11")["mail"]):
-                self.assertTrue(r.get("da_che"), subject)
-                self.assertFalse({"trich", "noi_dung"} & set(r))
-                self.assertNotIn("493021", json.dumps(r))
-            self.assertIn("error", self.call("nhap-tra-loi", "a", "11", "ok"))
+    def test_mail_bao_mat_doc_duoc_nhung_an_ma(self):
+        cases = [("Your verification code", "Chào anh. Code is 493021.", "493021"), ("493021 is your Foo code", "Chào anh", "493021"),
+                 ("Thông báo", "Chào anh. Mã xác minh của bạn: 1234", "1234"), ("Hi", "Chào anh. Your code: 123 456", "123 456"),
+                 ("Hi", "Chào anh. G-839201 is your verification code", "839201"), ("Mã OTP", "Chào anh\n4\n\n8\n\n2\n\n9\n\n1\n\n3", "4\n\n8"),
+                 ("Mã OTP", "Chào anh. Mã 482913 đang có hiệu lực", "482913"), ("Hi", "Chào anh. veri\u200bfication code 77\u200b1234", "771234"),
+                 ("Mật khẩu mới", "Chào anh. Mật khẩu: Kh!oqua#", "oqua"), ("Temporary password", "Chào anh. Your password is ab!c$9x", "c$9x"),
+                 ("App password", "Chào anh. abcd efgh ijkl mnop", "efgh"), ("Backup codes", "Chào anh. ABCD-EFGH backup code", "EFGH"),
+                 ("New API key", "Chào anh. sk-live_ab12cd34ef", "ab12cd"), ("Your login code", "Chào anh. Use X7K2P9", "X7K2P9")]
+        for subject, body, code in cases:
+            Fake.mails, Fake.log = {b"11": (raw(subject, body), b"23-Dec-2026 01:00:00 +0000", b"")}, []
+            snippet, full = self.call("moi")["mail"][0], self.call("doc", "a", "11")["mail"]
+            self.assertTrue(snippet["an_ma"] and full["an_ma"], body)
+            self.assertIn("Chào anh", snippet["trich"])
+            self.assertIn("Chào anh", full["noi_dung"])
+            self.assertIn(m.MASK, json.dumps(full, ensure_ascii=False))
+            self.call("nhap-tra-loi", "a", "11", "ok")
+            draft = self.drafts()[0]
+            for out in (json.dumps(snippet, ensure_ascii=False), full["tieu_de"] + full["noi_dung"], str(draft["Subject"]) + draft.get_content()):
+                self.assertNotIn(code, out, body)
+
+    def test_an_het_moi_nhom_cua_ma(self):
+        for code in ("123 456", "123-456", "1 2 3 4", "1\n\n2\n\n3\n\n4", "482913", "12345-67890", "1234 5678 9012", "abcd efgh ijkl mnop",
+                     "ABCD-EFGH", "X7K2 P9QM", "X7K2-P9QM", "G-482913", "sk-live_ab12cd34ef"):
+            for lead in ("Your code: ", "Your code is ", "Mã OTP của bạn là ", "App password: ", "Mã xác minh:\n", "Your backup codes\n"):
+                if code == "X7K2 P9QM" and lead.startswith("Your backup"):
+                    continue
+                out = m.mask_codes(f"Chào anh.\n{lead}{code}\nCảm ơn.")
+                rest = out.replace(m.MASK, "").replace(lead, "")
+                self.assertEqual(re.sub(r"\s+", " ", rest).strip(), "Chào anh. Cảm ơn.", (lead, code))
+
+    def test_mail_doc_khong_lam_treo(self):
+        n = 200_000
+        for text in ("code is " + "a" * n, "code: " + "a" * n, "code is " * (n // 8), "mã " * (n // 3), "1 " * n, "a-" * n, "A1-" * n + "@",
+                     "abcd " * (n // 5), "A1B2 " * (n // 5), "code:" + " " * n, "-----BEGIN " * (n // 11), "[link " * (n // 6)):
+            start = time.perf_counter()
+            m.mask_codes(text)
+            self.assertLess(time.perf_counter() - start, 3, text[:20])
+
+    def test_mail_bao_mat_giu_so_tien_ngay_va_link(self):
+        body = "Không đưa OTP cho ai. Số tiền 1.250.000đ, phí 5000 VND, lúc 21:52:46 ngày 23/12/2026. Xem https://a1b2c3.test/reset?t=99887766"
+        out = m.mask_codes(m.strip_urls(body))
+        for keep in ("1.250.000đ", "5000 VND", "21:52:46", "23/12/2026", "[link a1b2c3.test]", "Không đưa OTP cho ai"):
+            self.assertIn(keep, out)
+        self.assertNotIn("99887766", out)
 
     def test_ma_nam_sau_nhieu_link_dai(self):
         body = "\n".join("https://e.test/" + "x" * 500 for _ in range(30)) + "\nMã xác minh của bạn: 482913"
         Fake.mails = {b"11": (raw("Thông báo tài khoản", body), b"23-Dec-2026 01:00:00 +0000", b"")}
         r = self.call("doc", "a", "11")
-        self.assertTrue(r["mail"].get("da_che"))
+        self.assertTrue(r["mail"].get("an_ma"))
         self.assertNotIn("482913", json.dumps(r))
 
     def test_khong_che_nham(self):

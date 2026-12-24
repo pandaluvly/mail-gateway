@@ -30,7 +30,7 @@ MAX_FETCH_BYTES = 25 * 1024 * 1024
 SNIPPET_BYTES = 30000
 SNIPPET_CHARS = 200
 IMAP_TIMEOUT_S = 15
-HIDDEN = "(mail bảo mật, đã che: anh mở Gmail xem)"
+MASK = "[mã đã ẩn]"
 
 # So trên chữ đã bỏ dấu + chữ thường.
 _SECRET_RE = re.compile(
@@ -43,6 +43,23 @@ _SECRET_RE = re.compile(
 # Mẫu chung chung ("your code") chỉ tính khi có dãy 4–8 số, kẻo mail về mã nguồn bị che nhầm.
 _WEAK_RE = re.compile(r"\b(your|use|enter|the) (\S+ ){0,3}(code|pin)\b|\b(code|pin|ma) (is|la)\b|\bma (so )?cua (ban|anh|quy khach)\b")
 _DIGITS_RE = re.compile(r"(?<![\d.,/-])\d{3}[ -]?\d{3}(?![\d.,/-])|(?<![\d.,/-])\d{4,8}(?![\d.,/-])")
+# Chỉ dùng trong mail đã khớp is_secret: ẩn riêng mã, mật khẩu, khoá; chữ còn lại giữ nguyên.
+_NOT_MONEY = r"(?!\d|[.,/-]\d|\s?(?:đồng|đ|₫|vnđ|vnd|usd)(?!\w))"
+_CODE_RES = [
+    re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----.*?(?:-----END [^-]*-----|\Z)", re.DOTALL),
+    re.compile(r"(?<![\w-])[a-z]{4}(?:[ \u00a0][a-z]{4}){3}(?![\w-])"),  # mật khẩu ứng dụng Google
+    re.compile(r"(?<![\w@./-])(?=[\w-]*\d)(?=[\w-]*[^\W\d])[\w-]{5,}(?![\w@-]|\.\w)"),  # chữ lẫn số: G-123456, sk-ab12…
+    re.compile(r"(?<![\w-])[A-Z]{4,}(?:-[A-Z]{4,})+(?![\w-])"),  # mã khôi phục ABCD-EFGH
+    re.compile(r"(?<![\w-])\w{24,}(?![\w-])"),
+    re.compile(r"(?<!\d)(?<!\d[.,/:-])(?:\d(?:[\s-]{1,3}\d){3,7}|\d{2,6}(?:[ -]\d{2,6}){1,3}|\d{4,8})" + _NOT_MONEY, re.IGNORECASE),
+]
+# Giá trị đứng sau nhãn: nuốt cả dãy nhóm (123 456 · abcd efgh ijkl mnop · 1 2 3 4), kẻo chỉ ẩn nhóm đầu.
+_VALUE = (r"((?-i:[a-z]{4}(?:[ \u00a0][a-z]{4}){3})(?!\w)|\w(?:[\s-]{1,3}\w){3,11}(?!\w)|\d{2,8}(?:[ -]\d{2,8}){1,7}(?!\w)|"
+          r"(?-i:[A-Z0-9]{3,8}(?: [A-Z0-9]{3,8}){1,7})(?!\w)|\S+)")
+_AFTER_LABEL_RE = re.compile(
+    r"((?:password|passcode|passphrase|secret|api key|token|\b(?:code|pin|otp)|mật khẩu|mã)\b[^\n:]{0,40}:\s*)" + _VALUE, re.IGNORECASE)
+_AFTER_IS_RE = re.compile(r"((?:password|passcode|code|pin|otp|mật khẩu|mã)\b[^\n:.]{0,40}?\s(?:is|là)\s+)"
+                          r"(?=\S{0,200}[\d!#$%^&*+=~]|(?-i:[a-z]{4}(?:[ \u00a0][a-z]{4}){3})(?!\w)|\w(?:[\s-]{1,3}\w){3}(?!\w))" + _VALUE, re.IGNORECASE)
 _URL_RE = re.compile(r"\b(?:https?://|www\.)[^\s<>\"']+", re.IGNORECASE)
 _INTERNALDATE_RE = re.compile(rb'INTERNALDATE "([^"]+)"')
 _MSGID_RE = re.compile(rb"X-GM-MSGID (\d+)")
@@ -159,6 +176,25 @@ def is_secret(subject: str, text: str) -> bool:
     # Kiểm TOÀN BỘ chữ, sau khi rút link: đoạn in ra luôn nằm trong đoạn đã kiểm (review 23/12).
     whole = fold(strip_urls(subject + "\n" + text))
     return bool(_SECRET_RE.search(whole) or (_WEAK_RE.search(whole) and _DIGITS_RE.search(whole)))
+
+
+def mask_codes(text: str) -> str:
+    """Ẩn mã trong mail bảo mật. Gọi trên TOÀN BỘ chữ trước khi cắt, sau strip_urls."""
+    text = unicodedata.normalize("NFC", text)
+    for pattern in (_AFTER_LABEL_RE, _AFTER_IS_RE):
+        text = pattern.sub(lambda m: m.group(1) + (m.group(2) if m.group(2).startswith("[link") else MASK), text)
+    for pattern in _CODE_RES:
+        # Không đụng vào trong [link …] và [mã đã ẩn].
+        text = "".join(part if i % 2 else pattern.sub(MASK, part) for i, part in enumerate(re.split(r"(\[(?:link [^\]\n]{0,80}|mã đã ẩn)\])", text)))
+    return text
+
+
+def readable(msg: EmailMessage) -> tuple[str, str, bool]:
+    """(tiêu đề, nội dung, có ẩn mã): chữ được phép đưa ra ngoài. Mọi lệnh trả chữ của mail phải đi qua đây."""
+    subject, text = tidy(header(msg, "Subject")), body_text(msg)
+    secret = is_secret(subject, text)
+    subject, text = strip_urls(subject), strip_urls(text)
+    return (mask_codes(subject), mask_codes(text), True) if secret else (subject, text, False)
 
 
 def strip_urls(text: str) -> str:
@@ -353,14 +389,13 @@ def rows_of(box: Box, fetched: list[tuple[bytes, bytes]]) -> list[dict]:
 
 def summary(box: Box, meta: bytes, msg: EmailMessage) -> dict:
     when, msgid, flags = _when(meta), _MSGID_RE.search(meta), _FLAGS_RE.search(meta)
-    subject, text = header(msg, "Subject"), body_text(msg)
+    subject, text, masked = readable(msg)
     row = {"hop": box.name, "id": msgid.group(1).decode() if msgid else None,
            "luc": when.strftime("%Y-%m-%d %H:%M") if when else None,
            "tu": header(msg, "From")[:150], "chua_doc": b"\\Seen" not in (flags.group(1) if flags else b"")}
-    if is_secret(subject, text):
-        return {**row, "tieu_de": HIDDEN, "da_che": True}
-    return {**row, "tieu_de": strip_urls(subject)[:200],
-            "trich": re.sub(r"\s+", " ", strip_urls(text))[:SNIPPET_CHARS]}
+    if masked:
+        row["an_ma"] = True
+    return {**row, "tieu_de": subject[:200], "trich": re.sub(r"\s+", " ", text)[:SNIPPET_CHARS]}
 
 
 # ---------- lệnh ----------
@@ -467,10 +502,8 @@ def cmd_doc(accounts, args, now, factory) -> dict:
     def work(box: Box) -> dict:
         meta, msg = box.full(args.id)
         row = summary(box, meta, msg)
-        if row.get("da_che"):
-            return {"mail": row}
         row.pop("trich")
-        text = strip_urls(body_text(msg))
+        text = readable(msg)[1]
         row.update({"toi": header(msg, "To")[:500], "cc": header(msg, "Cc")[:500], "file_kem": attachments(msg),
                     "noi_dung": text[:MAX_DOC_CHARS]})
         if len(text) > MAX_DOC_CHARS:
@@ -506,8 +539,8 @@ def cmd_nhap_tra_loi(accounts, args, now, factory) -> dict:
     def work(box: Box) -> dict:
         meta, orig = box.full(args.id)
         subject, text = header(orig, "Subject"), body_text(orig)
-        if is_secret(subject, text):
-            raise GateError("mail bảo mật, không soạn trả lời qua đây")
+        if is_secret(subject, text):  # không chép mã vào nháp
+            subject, text, _ = readable(orig)
         me = box.address.casefold()
         sender = _addrs(orig, "From")
         mine = any(a.casefold() == me for a in sender)
