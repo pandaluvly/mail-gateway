@@ -3,11 +3,14 @@
 
 Địa chỉ ở biến MG_URL. Key ở biến MG_API_KEY, không có thì đọc keychain macOS (mail-gateway-api / mgw-cli).
 """
+import base64
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 
@@ -18,9 +21,11 @@ HELP = """mgw hop [--kiem]                                   các hộp đã n�
 mgw moi [--hop H] [--gio 24] [--chua-doc] [--tat-ca] [--limit N]
 mgw tim "<câu tìm Gmail>" [--hop H] [--limit N]
 mgw doc <hộp> <id>
-mgw nhap-tra-loi <hộp> <id> <nội dung | -> [--cc-het]
-mgw nhap-moi <hộp> <tới> <tiêu đề> <nội dung | -> [--cc A]
-Nội dung là "-" thì đọc từ stdin. Thêm --json để lấy JSON. Không có lệnh gửi: nháp nằm ở Thư nháp của Gmail."""
+mgw nhap-tra-loi <hộp> <id> <nội dung | -> [--cc-het] [--kem file]…
+mgw nhap-moi <hộp> <tới> <tiêu đề> <nội dung | -> [--cc A] [--kem file]…
+mgw gui <hộp> <id nháp>                            gửi đúng nháp đó (id do lệnh nhap-* in ra)
+Nội dung là "-" thì đọc từ stdin. Thêm --json để lấy JSON. Chỉ gui mới gửi thật."""
+SECRET_FILE = re.compile(r"^\.|\.env(\.|$)|\.(pem|key|p12|pfx|kdbx|keychain(-db)?)$|^id_(rsa|ed25519|ecdsa)|^credentials|secret", re.IGNORECASE)
 
 
 def api_key() -> str:
@@ -39,7 +44,7 @@ def call(cmd: str, args: dict) -> dict:
         {"Authorization": "Bearer " + api_key(), "Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=90) as response:
+        with opener.open(request, timeout=180) as response:
             return json.load(response)
     except urllib.error.HTTPError as err:
         try:
@@ -47,8 +52,32 @@ def call(cmd: str, args: dict) -> dict:
         except ValueError:
             raise core.GateError(f"gateway trả mã {err.code}") from None
     except (OSError, ValueError, http.client.HTTPException) as err:
-        extra = "; chưa rõ nháp đã lưu chưa, kiểm Thư nháp trước khi chạy lại" if cmd.startswith("nhap") else ""
+        extra = ("; chưa rõ nháp đã lưu chưa, kiểm Thư nháp trước khi chạy lại" if cmd.startswith("nhap") else
+                 "; CHƯA RÕ đã gửi chưa, xem mục Đã gửi, đừng gửi lại" if cmd == "gui" else "")
         raise core.GateError(f"không nối được mail-gateway ({type(err).__name__}){extra}") from None
+
+
+def take_files(argv: list) -> tuple:
+    """Tách các cặp `--kem <đường dẫn>` khỏi argv, đọc file."""
+    rest, files, total = [], [], 0
+    items = iter(argv)
+    for item in items:
+        if item != "--kem":
+            rest.append(item)
+            continue
+        path = os.path.expanduser(next(items, ""))
+        name = os.path.basename(os.path.realpath(path))
+        if SECRET_FILE.search(name) or SECRET_FILE.search(os.path.basename(path)):
+            raise core.UsageError(f"{name}: file loại này có thể chứa mật khẩu, không đính kèm")
+        try:
+            total += os.path.getsize(path)
+            if total > core.MAX_FILES_BYTES:
+                raise core.UsageError(f"file kèm quá {core.MAX_FILES_BYTES // 1024 // 1024} MB")
+            with open(path, "rb") as fh:
+                files.append({"ten": unicodedata.normalize("NFC", os.path.basename(path)), "du_lieu": base64.b64encode(fh.read()).decode()})
+        except OSError as err:
+            raise core.UsageError(f"không đọc được file {path or '(thiếu đường dẫn)'} ({type(err).__name__})") from None
+    return rest, files
 
 
 def show(result: dict) -> None:
@@ -73,7 +102,7 @@ def show(result: dict) -> None:
     else:
         for name, value in result.items():
             if value:
-                print(f"{name}: {value}")
+                print(f"{name}: {', '.join(value) if isinstance(value, list) else value}")
 
 
 def main(argv: list) -> int:
@@ -83,9 +112,14 @@ def main(argv: list) -> int:
         print(HELP)
         return 0
     try:
+        files = []
+        if argv[0].startswith("nhap"):
+            argv, files = take_files(argv)
         if argv[0].startswith("nhap") and "-" in argv:
             argv[argv.index("-")] = sys.stdin.read()
         args = {k: v for k, v in vars(core.build_parser().parse_args(argv)).items() if v not in (None, False)}
+        if files:
+            args["file_kem"] = files
         result = call(args.pop("cmd"), args)
     except core.UsageError as err:
         print(f"{err}\n\n{HELP}", file=sys.stderr)

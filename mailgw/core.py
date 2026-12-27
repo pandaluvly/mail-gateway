@@ -1,11 +1,12 @@
-"""Lõi đọc mail và lưu nháp qua IMAP. KHÔNG có đường gửi, xoá, đổi nhãn.
+"""Lõi đọc mail, lưu nháp qua IMAP, gửi một nháp có sẵn qua SMTP. KHÔNG gửi được nội dung chưa nằm trong Thư nháp.
 
-Đọc bằng EXAMINE + BODY.PEEK (không đánh dấu đã đọc). Ghi duy nhất: APPEND vào thư mục Nháp.
+Đọc bằng EXAMINE + BODY.PEEK (không đánh dấu đã đọc). Ghi: APPEND vào thư mục Nháp; gửi xong chuyển đúng nháp đó vào Thùng rác.
 Dùng phần mở rộng IMAP của Gmail (X-GM-RAW, X-GM-MSGID) nên chỉ nối hộp Gmail/Google Workspace. Chỉ dùng thư viện chuẩn.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import datetime as dt
 import email
@@ -14,7 +15,10 @@ import email.utils
 import html.parser
 import imaplib
 import json
+import mimetypes
 import re
+import smtplib
+import threading
 import time
 import unicodedata
 from email.message import EmailMessage
@@ -30,6 +34,11 @@ MAX_FETCH_BYTES = 25 * 1024 * 1024
 SNIPPET_BYTES = 30000
 SNIPPET_CHARS = 200
 IMAP_TIMEOUT_S = 15
+SMTP_TIMEOUT_S = 45
+MAX_FILES = 10
+MAX_FILES_BYTES = 15 * 1024 * 1024  # Gmail nhận tối đa 25 MB sau khi mã hoá base64
+MAX_RECIPIENTS = 20
+UNREADABLE = "(không đọc được)"
 MASK = "[mã đã ẩn]"
 
 # So trên chữ đã bỏ dấu + chữ thường.
@@ -65,6 +74,7 @@ _INTERNALDATE_RE = re.compile(rb'INTERNALDATE "([^"]+)"')
 _MSGID_RE = re.compile(rb"X-GM-MSGID (\d+)")
 _UID_RE = re.compile(rb"\bUID (\d+)")
 _FLAGS_RE = re.compile(rb"FLAGS \(([^)]*)\)")
+_APPENDUID_RE = re.compile(rb"APPENDUID \d+ (\d+)")
 _SIZE_RE = re.compile(rb"RFC822\.SIZE (\d+)")
 _LIST_RE = re.compile(rb'\((?P<flags>[^)]*)\) (?:"[^"]*"|NIL) (?P<name>.+)$')
 
@@ -75,6 +85,10 @@ class UsageError(Exception):
 
 class GateError(Exception):
     pass
+
+
+class Unsure(Exception):
+    """Có thể đã gửi. Người gọi không được tự gửi lại."""
 
 
 class _Parser(argparse.ArgumentParser):
@@ -115,7 +129,7 @@ def _body(value: str) -> str:
 def _msgid(value: str) -> str:
     if not re.fullmatch(r"[0-9]{1,20}", value):
         raise UsageError("id mail phải là số, lấy từ lệnh moi hoặc tim")
-    return value
+    return str(int(value))  # một mail một cách viết: "007" và "7" không được thành hai lượt gửi
 
 
 def _addresses(value: str) -> str:
@@ -124,6 +138,28 @@ def _addresses(value: str) -> str:
     if not parsed or len(parsed) > 10 or any(not re.fullmatch(r"[^@\s,;<>\"]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", a) for _, a in parsed):
         raise UsageError("địa chỉ mail không hợp lệ")
     return ", ".join(a for _, a in parsed)
+
+
+def read_files(value: Any) -> list[tuple[str, bytes]]:
+    """`file_kem` của API: [{"ten": "bao-gia.pdf", "du_lieu": "<base64>"}]."""
+    if not isinstance(value, list) or len(value) > MAX_FILES:
+        raise UsageError(f"file_kem phải là danh sách tối đa {MAX_FILES} file")
+    out, total = [], 0
+    for item in value:
+        if not isinstance(item, dict) or set(item) != {"ten", "du_lieu"} or not all(isinstance(v, str) for v in item.values()):
+            raise UsageError("mỗi file_kem cần đúng ten và du_lieu (base64)")
+        name = _line(150)(item["ten"])
+        if re.search(r"[/\\]", name) or name.startswith("."):
+            raise UsageError("tên file kèm không hợp lệ")
+        try:
+            data = base64.b64decode(item["du_lieu"], validate=True)
+        except ValueError:
+            raise UsageError("du_lieu của file kèm không phải base64") from None
+        total += len(data)
+        if not data or total > MAX_FILES_BYTES:
+            raise UsageError(f"file kèm rỗng hoặc tổng quá {MAX_FILES_BYTES // 1024 // 1024} MB")
+        out.append((name, data))
+    return out
 
 
 def build_parser() -> _Parser:
@@ -161,6 +197,10 @@ def build_parser() -> _Parser:
     nhap.add_argument("tieu_de", type=_line(200))
     nhap.add_argument("noi_dung", type=_body)
     nhap.add_argument("--cc", type=_addresses)
+
+    gui = sub.add_parser("gui", add_help=False)
+    gui.add_argument("hop", type=_line(40))
+    gui.add_argument("id", type=_msgid)
     return parser
 
 
@@ -275,7 +315,7 @@ def header(msg: EmailMessage, name: str) -> str:
     try:
         return no_surrogates(re.sub(r"\s+", " ", str(msg.get(name) or "")).strip())
     except Exception:  # header hỏng của người gửi không được làm sập cả danh sách
-        return "(không đọc được)"
+        return UNREADABLE
 
 
 def attachments(msg: EmailMessage) -> list[str]:
@@ -325,12 +365,13 @@ class Box:
         data = self._ok(self.conn.uid("SEARCH", *criteria, "X-GM-RAW"))
         return (data[0] or b"").split() if data else []
 
-    def by_msgid(self, msgid: str) -> bytes:
-        self.open(self.folder(b"\\All"))
+    def by_msgid(self, msgid: str, flag: bytes = b"\\All") -> bytes:
+        self.open(self.folder(flag))
         data = self._ok(self.conn.uid("SEARCH", "X-GM-MSGID", msgid))
         uids = (data[0] or b"").split() if data else []
         if not uids:
-            raise GateError("không thấy mail này (đã xoá hoặc sai id/hộp)")
+            raise GateError("không thấy mail này (đã xoá hoặc sai id/hộp)" if flag == b"\\All" else
+                            "nháp này không còn trong Thư nháp (đã gửi, đã xoá, hoặc anh vừa sửa trong Gmail); chưa gửi gì")
         return uids[0]
 
     def fetch(self, uids: list[bytes], body: str) -> list[tuple[bytes, bytes]]:
@@ -346,7 +387,13 @@ class Box:
         return out
 
     def full(self, msgid: str) -> tuple[bytes, EmailMessage]:
-        uid = self.by_msgid(msgid)
+        meta, raw = self.raw(self.by_msgid(msgid))
+        try:
+            return meta, parse(raw)
+        except Exception:
+            raise GateError("mail này hỏng định dạng, anh mở Gmail xem") from None
+
+    def raw(self, uid: bytes) -> tuple[bytes, bytes]:
         size = _SIZE_RE.search(b" ".join(x for x in self._ok(self.conn.uid("FETCH", uid.decode(), "(RFC822.SIZE)"))
                                          if isinstance(x, bytes)))
         if size and int(size.group(1)) > MAX_FETCH_BYTES:
@@ -354,15 +401,30 @@ class Box:
         rows = self.fetch([uid], "BODY.PEEK[]")
         if not rows:
             raise GateError("không tải được mail này")
-        try:
-            return rows[0][0], parse(rows[0][1])
-        except Exception:
-            raise GateError("mail này hỏng định dạng, anh mở Gmail xem") from None
+        return rows[0]
 
-    def save_draft(self, msg: EmailMessage) -> None:
+    def save_draft(self, msg: EmailMessage) -> Optional[str]:
+        """Trả id nháp, hoặc None khi đã lưu mà không tra được id."""
         folder = self.folder(b"\\Drafts")
-        self._ok(self.conn.append(folder, "(\\Draft)", imaplib.Time2Internaldate(time.time()),
-                                  msg.as_bytes(policy=email.policy.SMTP)))
+        try:
+            data = self._ok(self.conn.append(folder, "(\\Draft)", imaplib.Time2Internaldate(time.time()),
+                                             msg.as_bytes(policy=email.policy.SMTP)))
+        except OSError as err:
+            raise GateError(f"đứt kết nối lúc lưu ({type(err).__name__}), chưa rõ nháp đã lưu chưa; kiểm Thư nháp trước khi lưu lại") from None
+        try:
+            uid = _APPENDUID_RE.search(b" ".join(x for x in data if isinstance(x, bytes)))
+            self.open(folder)
+            found = _MSGID_RE.search(b" ".join(
+                x for x in self._ok(self.conn.uid("FETCH", uid.group(1).decode(), "(X-GM-MSGID)")) if isinstance(x, bytes)))
+            return found.group(1).decode()
+        except Exception:  # nháp đã nằm trong Gmail: không báo lỗi kẻo người gọi lưu thêm bản nữa
+            return None
+
+    def trash_draft(self, uid: bytes) -> None:
+        """Chỉ gọi sau khi nháp đã gửi. Thùng rác Gmail giữ 30 ngày."""
+        trash = self.folder(b"\\Trash")
+        self._ok(self.conn.select(self.folder(b"\\Drafts")))
+        self._ok(self.conn.uid("MOVE", uid.decode(), trash))
 
 
 def _when(meta: bytes) -> Optional[dt.datetime]:
@@ -512,7 +574,7 @@ def cmd_doc(accounts, args, now, factory) -> dict:
     return _with_box(accounts, args, factory, work)
 
 
-def _draft(box: Box, to: str, cc: str, subject: str, body: str) -> EmailMessage:
+def _draft(box: Box, to: str, cc: str, subject: str, body: str, files: list[tuple[str, bytes]]) -> EmailMessage:
     msg = EmailMessage(policy=email.policy.SMTP)
     msg["From"] = box.address
     msg["To"] = to
@@ -522,12 +584,18 @@ def _draft(box: Box, to: str, cc: str, subject: str, body: str) -> EmailMessage:
     msg["Date"] = email.utils.format_datetime(dt.datetime.now(VN))
     msg["Message-ID"] = email.utils.make_msgid(domain=box.address.rsplit("@", 1)[-1])
     msg.set_content(body + "\n")
+    for name, data in files:
+        kind, packed = mimetypes.guess_type(name)
+        kind = "application/octet-stream" if packed or not kind else kind  # a.tar.gz là file nén, không phải tar
+        main, sub = kind.split("/", 1) if not kind.startswith(("message/", "multipart/")) else ("application", "octet-stream")
+        msg.add_attachment(data, maintype=main, subtype=sub, filename=name)
     return msg
 
 
-def _saved(box: Box, msg: EmailMessage) -> dict:
-    return {"ket_qua": "da_luu_nhap", "hop": box.name, "toi": str(msg["To"]), "cc": str(msg["Cc"] or ""),
-            "tieu_de": str(msg["Subject"]), "ghi_chu": "Mới lưu nháp, CHƯA gửi. Anh mở Gmail, mục Thư nháp, xem rồi bấm gửi."}
+def _saved(box: Box, msg: EmailMessage, draft_id: Optional[str]) -> dict:
+    return {"ket_qua": "da_luu_nhap", "hop": box.name, "id": draft_id, "toi": str(msg["To"]), "cc": str(msg["Cc"] or ""),
+            "tieu_de": str(msg["Subject"]), "file_kem": attachments(msg),
+            "ghi_chu": "Mới lưu nháp ở Thư nháp, CHƯA gửi. Chỉ gửi khi anh đã xem và bảo gửi."}
 
 
 def _addrs(msg: EmailMessage, *names: str) -> list[str]:
@@ -554,14 +622,13 @@ def cmd_nhap_tra_loi(accounts, args, now, factory) -> dict:
         quote = "\n".join("> " + line for line in text[:MAX_QUOTE_CHARS].splitlines())
         body = f"{args.noi_dung}\n\nVào {when:%H:%M %d/%m/%Y}, {header(orig, 'From')} viết:\n{quote}" if when else args.noi_dung
         title = subject if re.match(r"(?i)re\s*:", subject) else f"Re: {subject}"
-        msg = _draft(box, ", ".join(to), ", ".join(cc), title.strip(), body)
+        msg = _draft(box, ", ".join(to), ", ".join(cc), title.strip(), body, args.files)
         orig_id = header(orig, "Message-ID")
         if re.fullmatch(r"<[^<>\s]+>", orig_id):
             refs = re.findall(r"<[^<>\s]+>", header(orig, "References"))[-20:]
             msg["In-Reply-To"] = orig_id
             msg["References"] = " ".join([*refs, orig_id])
-        box.save_draft(msg)
-        result = _saved(box, msg)
+        result = _saved(box, msg, box.save_draft(msg))
         result["tieu_de"] = strip_urls(result["tieu_de"])
         reply_to = {a.casefold() for a in _addrs(orig, "Reply-To")}
         if not mine and reply_to and reply_to != {a.casefold() for a in sender}:
@@ -572,27 +639,140 @@ def cmd_nhap_tra_loi(accounts, args, now, factory) -> dict:
 
 def cmd_nhap_moi(accounts, args, now, factory) -> dict:
     def work(box: Box) -> dict:
-        msg = _draft(box, args.toi, args.cc or "", args.tieu_de, args.noi_dung)
-        box.save_draft(msg)
-        return _saved(box, msg)
+        msg = _draft(box, args.toi, args.cc or "", args.tieu_de, args.noi_dung, args.files)
+        return _saved(box, msg, box.save_draft(msg))
     return _with_box(accounts, args, factory, work)
 
 
+class Sends:
+    """Chặn gửi trùng và đếm số mail trong ngày. Mất khi restart; gửi trùng sau restart do Message-ID chặn (cmd_gui)."""
+
+    def __init__(self, per_day: int = 20):
+        self.per_day, self.lock = per_day, threading.Lock()
+        self.day, self.count, self.taken = None, 0, set()
+
+    def take(self, key: tuple[str, str], day: dt.date) -> None:
+        with self.lock:
+            if self.day != day:
+                self.day, self.count = day, 0
+            if key in self.taken:
+                raise GateError("nháp này đã gửi hoặc đang gửi; xem mục Đã gửi, không gửi lại")
+            if self.count >= self.per_day:
+                raise GateError(f"đã đủ {self.per_day} mail gửi trong hôm nay, chưa gửi mail này")
+            self.taken.add(key)
+            self.count += 1
+
+    def release(self, key: tuple[str, str]) -> None:
+        """Chắc chắn chưa gửi."""
+        with self.lock:
+            self.taken.discard(key)
+            self.count = max(0, self.count - 1)
+
+
+SENDS = Sends()
+_DROP_HEADERS_RE = re.compile(rb"^(?:Message-ID|Bcc|Date):.*\r?\n(?:[ \t].*\r?\n)*", re.IGNORECASE | re.MULTILINE)
+
+
+def outgoing(raw: bytes, message_id: str, now: dt.datetime) -> bytes:
+    """Mail gửi đi = nháp nguyên byte, chỉ thay Message-ID, Date và bỏ Bcc."""
+    head, gap, body = raw.partition(b"\r\n\r\n")
+    if not gap:
+        raise GateError("nháp hỏng định dạng, chưa gửi; anh mở Gmail xem")
+    head = _DROP_HEADERS_RE.sub(b"", head + b"\r\n")
+    top = f"Message-ID: {message_id}\r\nDate: {email.utils.format_datetime(now)}\r\n".encode("ascii")
+    return top + head + b"\r\n" + body
+
+
+def _smtp_send(factory, account: dict, to: list[str], data: bytes) -> list[str]:
+    """Trả các địa chỉ bị từ chối. GateError = chắc chắn chưa gửi; Unsure = có thể đã gửi."""
+    try:
+        smtp = factory("smtp.gmail.com", 465, timeout=SMTP_TIMEOUT_S)
+    except (OSError, smtplib.SMTPException) as err:
+        raise GateError(f"không nối được máy chủ gửi của Gmail ({type(err).__name__}), chưa gửi") from None
+    try:
+        try:
+            smtp.login(account["email"], account["password"])
+        except (OSError, smtplib.SMTPException) as err:
+            raise GateError(f"Gmail từ chối đăng nhập để gửi ({type(err).__name__}), chưa gửi") from None
+        try:
+            return list(smtp.sendmail(account["email"], to, data))
+        except smtplib.SMTPRecipientsRefused:
+            raise GateError("Gmail từ chối mọi địa chỉ nhận, chưa gửi") from None
+        except (smtplib.SMTPSenderRefused, smtplib.SMTPDataError) as err:
+            raise GateError(f"Gmail từ chối mail này (mã {err.smtp_code}), chưa gửi") from None
+        except (OSError, smtplib.SMTPException) as err:
+            raise Unsure(f"đứt kết nối lúc gửi ({type(err).__name__}), CHƯA RÕ đã gửi chưa; anh xem mục Đã gửi, đừng gửi lại") from None
+    finally:
+        try:
+            smtp.close()
+        except Exception:
+            pass
+
+
+def cmd_gui(accounts, args, now, factory) -> dict:
+    def work(box: Box) -> dict:
+        message_id = f"<nhap-{args.id}@{box.address.rsplit('@', 1)[-1]}>"
+        box.open(box.folder(b"\\All"))
+        if box.search(f"rfc822msgid:{message_id[1:-1]}"):
+            raise GateError("nháp này đã gửi rồi, xem mục Đã gửi")
+        uid = box.by_msgid(args.id, b"\\Drafts")
+        _, raw = box.raw(uid)
+        try:
+            msg = parse(raw)
+            to = _addrs(msg, "To", "Cc", "Bcc")
+            if any(header(msg, n) == UNREADABLE for n in ("To", "Cc", "Bcc")):
+                raise ValueError  # bỏ sót người nhận mà không ai biết
+        except Exception:
+            raise GateError("nháp hỏng định dạng, chưa gửi; anh mở Gmail xem") from None
+        if not to:
+            raise GateError("nháp chưa có người nhận, chưa gửi")
+        if len(to) > MAX_RECIPIENTS:
+            raise GateError(f"nháp có hơn {MAX_RECIPIENTS} người nhận, anh gửi trong Gmail")
+        data = outgoing(raw, message_id, now)
+        result = {"ket_qua": "da_gui", "hop": box.name, "toi": header(msg, "To"), "cc": header(msg, "Cc"),
+                  "tieu_de": strip_urls(header(msg, "Subject")), "file_kem": attachments(msg)}
+        bcc = _addrs(msg, "Bcc")
+        if bcc:
+            result["bcc"] = ", ".join(bcc)
+        refused = _smtp_send(args.smtp, accounts[box.name], to, data)  # sau dòng này không được ném lỗi: mail đã đi
+        if refused:
+            result["canh_bao"] = "Gmail từ chối các địa chỉ này, họ KHÔNG nhận được: " + ", ".join(refused)
+        try:
+            box.trash_draft(uid)
+        except Exception:
+            result["ghi_chu"] = "Đã gửi, nhưng bản nháp còn trong Thư nháp; anh xoá giúp, đừng gửi lại."
+        return result
+
+    key = (_known(accounts, args.hop), args.id)
+    args.sends.take(key, now.astimezone(VN).date())
+    try:
+        return _with_box(accounts, args, factory, work)
+    except Unsure:
+        raise
+    except Exception:  # mọi lỗi khác đều xảy ra trước khi Gmail nhận mail
+        args.sends.release(key)
+        raise
+
+
 COMMANDS = {"hop": cmd_hop, "moi": cmd_moi, "tim": cmd_tim, "doc": cmd_doc, "nhap-tra-loi": cmd_nhap_tra_loi,
-            "nhap-moi": cmd_nhap_moi}
+            "nhap-moi": cmd_nhap_moi, "gui": cmd_gui}
 
 
 def run(argv: list[str], accounts: dict[str, dict], now: Optional[dt.datetime] = None,
-        factory: Callable[..., Any] = imaplib.IMAP4_SSL) -> tuple[int, dict]:
+        factory: Callable[..., Any] = imaplib.IMAP4_SSL, files: Optional[list[tuple[str, bytes]]] = None,
+        smtp: Callable[..., Any] = smtplib.SMTP_SSL, sends: Sends = SENDS) -> tuple[int, dict]:
     """Trả (mã HTTP, kết quả). Không bao giờ ném lỗi, không bao giờ để lộ nội dung mail trong câu báo lỗi."""
     now = now or dt.datetime.now(VN)
     try:
         if not argv or argv[0] not in COMMANDS:
             raise UsageError("lệnh cho phép: " + ", ".join(COMMANDS))
         args = build_parser().parse_args(argv)
+        args.files, args.smtp, args.sends = files or [], smtp, sends
         return 200, COMMANDS[argv[0]](accounts, args, now, factory)
     except UsageError as err:
         return 400, {"error": str(err)}
+    except Unsure as err:
+        return 502, {"error": str(err), "chua_ro": True}
     except GateError as err:
         return 502, {"error": str(err)}
     except (OSError, imaplib.IMAP4.error) as err:

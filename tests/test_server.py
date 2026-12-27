@@ -1,4 +1,5 @@
 """Test API qua HTTP thật trên localhost, IMAP giả."""
+import base64
 import contextlib
 import functools
 import http.client
@@ -11,11 +12,12 @@ from unittest import mock
 from mailgw import core, server
 from mailgw.config import ConfigError, hash_key, load, new_key
 
-from .test_core import NOW, Fake, raw
+from .test_core import NOW, Fake, FakeSmtp, raw
 
-FULL, READ, ONE = new_key(), new_key(), new_key()
+FULL, READ, ONE, SEND = new_key(), new_key(), new_key(), new_key()
 ENV = {"MAILBOX_CONG_TY": "me@pandify.test:abcd efgh ijkl mnop", "MAILBOX_RIENG": "b@pandify.test:xxxx",
        "API_KEY_FULL": f"{hash_key(FULL)}|doc,nhap|*", "API_KEY_READ": f"{hash_key(READ)}|doc|*",
+       "API_KEY_SEND": f"{hash_key(SEND)}|doc,nhap,gui|cong-ty",
        "API_KEY_ONE": f"{hash_key(ONE)}|doc,nhap|rieng", "PATH": "/bin"}
 
 
@@ -28,7 +30,7 @@ class Config(unittest.TestCase):
 
     def test_sai_thi_dung_va_khong_in_gia_tri(self):
         for change in ({"MAILBOX_X": "BIMAT"}, {"MAILBOX_X": "x@y.test:"}, {"API_KEY_X": "BIMAT|doc|*"},
-                       {"API_KEY_X": f"{'a' * 64}|gui|*"}, {"API_KEY_X": f"{'a' * 64}|doc,gui|*"},
+                       {"API_KEY_X": f"{'a' * 64}|gui|*"}, {"API_KEY_X": f"{'a' * 64}|doc,xoa|*"},
                        {"API_KEY_X": f"{'a' * 64}|doc|khong-co"}, {"API_KEY_X": f"{'a' * 64}|doc|"}):
             with self.assertRaises(ConfigError) as caught:
                 load({**ENV, **change})
@@ -44,7 +46,9 @@ class Api(unittest.TestCase):
         redirect = contextlib.redirect_stdout(self.out)
         redirect.__enter__()
         self.addCleanup(redirect.__exit__, None, None, None)
-        self.start(functools.partial(core.run, now=NOW, factory=Fake))
+        Fake.drafts, Fake.sent, Fake.move_fails = set(), set(), None
+        FakeSmtp.fail, FakeSmtp.out, FakeSmtp.refuse, FakeSmtp.hold = None, [], {}, None
+        self.start(functools.partial(core.run, now=NOW, factory=Fake, smtp=FakeSmtp, sends=core.Sends()))
 
     def start(self, runner):
         self.srv = server.Server(("127.0.0.1", 0), server.make_handler(load(ENV), runner))
@@ -76,7 +80,7 @@ class Api(unittest.TestCase):
             self.assertEqual(self.call(cmd, args)[0], 400, (cmd, args))
         self.assertEqual(self.call("moi", body="{")[0], 400)
         self.assertEqual(self.call("moi", body="x" * (server.MAX_BODY_BYTES + 1))[0], 413)
-        for path in ("gui", "/v1/", "/moi", "/v1/../healthz"):
+        for path in ("xoa", "/v1/", "/moi", "/v1/../healthz"):
             self.assertEqual(self.call(path)[0], 404, path)
 
     def test_mail_bang_ma_la_khong_lam_hong_danh_sach(self):
@@ -126,6 +130,27 @@ class Api(unittest.TestCase):
         self.assertFalse([x for x in Fake.log if x[0] == "append"])
         self.assertEqual(self.call("nhap-moi", draft)[1]["ket_qua"], "da_luu_nhap")
 
+    def test_gui_can_quyen_rieng_va_chi_nhan_nhap(self):
+        file = {"ten": "BIMAT.pdf", "du_lieu": base64.b64encode(b"x" * 300_000).decode()}
+        draft = self.call("nhap-moi", {"hop": "cong-ty", "toi": "bimat@y.test", "tieu_de": "BIMAT", "noi_dung": "BIMAT", "file_kem": [file]}, key=SEND)[1]
+        self.assertEqual(draft["file_kem"], ["BIMAT.pdf"])
+        target = {"hop": "cong-ty", "id": draft["id"]}
+        for key in (READ, ONE, FULL):
+            self.assertEqual(self.call("gui", target, key=key)[0], 403)
+        self.assertEqual(self.call("gui", {**target, "toi": "x@y.test"}, key=SEND)[0], 400)
+        self.assertEqual(self.call("gui", {"hop": "rieng", "id": draft["id"]}, key=SEND)[0], 400)
+        self.assertEqual(FakeSmtp.out, [])
+        self.assertEqual(self.call("gui", target, key=SEND)[1]["ket_qua"], "da_gui")
+        self.assertEqual(self.call("gui", target, key=SEND)[0], 502)
+        self.assertEqual(len(FakeSmtp.out), 1)
+        self.assertNotIn("bimat", self.out.getvalue().lower())
+
+    def test_file_kem_chi_o_lenh_nhap(self):
+        self.assertEqual(self.call("moi", {"file_kem": []})[0], 400)
+        self.assertEqual(self.call("nhap-moi", {"hop": "cong-ty", "toi": "a@y.test", "tieu_de": "x", "noi_dung": "x", "file_kem": "x"})[0], 400)
+        status = self.call("nhap-moi", body="", headers={"Content-Length": str(server.MAX_UPLOAD_BYTES + 1)})[0]
+        self.assertEqual(status, 413)
+
     def test_log_khong_co_noi_dung(self):
         self.call("tim", {"q": "BIMAT"})
         self.call("tim", {"q": "x"}, key="mg_BIMAT")
@@ -135,7 +160,7 @@ class Api(unittest.TestCase):
     def test_qua_tai_tra_503(self):
         gate, started = threading.Event(), threading.Semaphore(0)
 
-        def slow(argv, accounts):
+        def slow(argv, accounts, files):
             started.release()
             gate.wait(5)
             return 200, {"tong": 0}

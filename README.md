@@ -1,11 +1,12 @@
 # mail-gateway
 
-A small internal API that lets agents and scripts read several Gmail / Google Workspace mailboxes and save drafts. **It cannot send, delete, move or label mail**: that code does not exist here. You review the draft in Gmail and press Send yourself.
+A small internal API that lets agents and scripts read several Gmail / Google Workspace mailboxes, save drafts with attachments, and send a draft you approved. **It only sends a message that already sits in Drafts**, by id, never text passed in the request. It cannot delete other mail or change labels.
 
 - Python standard library only, no database, no stored mail.
-- One API key per client, limited to chosen mailboxes and to read-only or read + draft.
+- One API key per client, limited to chosen mailboxes and to read (`doc`), draft (`nhap`) and send (`gui`) rights.
+- A draft is sent at most once, even after a restart, and at most `MAX_SENDS_PER_DAY` (20) messages go out per day (counted since the last restart). The sent draft moves to Trash.
 - Reading never marks a message as read (`EXAMINE` + `BODY.PEEK`).
-- Messages that look like one-time codes or password resets are hidden, and links are cut to their domain. This is pattern matching on English and Vietnamese text, so it can miss some.
+- One-time codes, passwords and keys are masked in messages that look like security mail, and links are cut to their domain. This is pattern matching on English and Vietnamese text, so it can miss some.
 
 Command names, parameters and messages are in Vietnamese.
 
@@ -29,8 +30,11 @@ Create the app password at <https://myaccount.google.com/apppasswords> (needs 2-
 | `moi` | `hop`, `gio` (24), `chua_doc`, `tat_ca`, `limit` (20) | new inbox mail from the last `gio` hours; promotions and social are skipped unless `tat_ca` |
 | `tim` | `q`, `hop`, `limit` (10) | Gmail search syntax |
 | `doc` | `hop`, `id` | read one message; attachments by name only |
-| `nhap-tra-loi` | `hop`, `id`, `noi_dung`, `cc_het` | save a reply draft in the same thread |
-| `nhap-moi` | `hop`, `toi`, `tieu_de`, `noi_dung`, `cc` | save a new draft |
+| `nhap-tra-loi` | `hop`, `id`, `noi_dung`, `cc_het`, `file_kem` | save a reply draft in the same thread |
+| `nhap-moi` | `hop`, `toi`, `tieu_de`, `noi_dung`, `cc`, `file_kem` | save a new draft; returns its `id` |
+| `gui` | `hop`, `id` | send that draft |
+
+`file_kem` is `[{"ten": "quote.pdf", "du_lieu": "<base64>"}]`, up to 10 files and 15 MB in total. If `gui` returns `chua_ro: true`, the message may have gone out: check Sent, do not retry.
 
 Leave out `hop` to cover every mailbox the key can see. If one mailbox fails, the others are still returned and `loi` names the failure.
 Errors return `{"error": "…"}`: 400 bad input, 401 key, 403 rights, 502 Gmail, 503 busy.

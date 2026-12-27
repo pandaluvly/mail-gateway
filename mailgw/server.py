@@ -16,6 +16,7 @@ from . import core
 from .config import Config, ConfigError, load
 
 MAX_BODY_BYTES = 128 * 1024
+MAX_UPLOAD_BYTES = 21 * 1024 * 1024  # 15 MB file sau base64, chỉ cho lệnh lưu nháp
 MAX_CONCURRENT = 6  # Gmail cho tối đa 15 kết nối IMAP cùng lúc trên một hộp
 SOCKET_TIMEOUT_S = 20
 
@@ -30,7 +31,9 @@ DRAFT = {
     "nhap-tra-loi": (("hop", "id", "noi_dung"), {}, {"cc_het": "--cc-het"}),
     "nhap-moi": (("hop", "toi", "tieu_de", "noi_dung"), {"cc": "--cc"}, {}),
 }
-ROUTES = {**READ, **DRAFT}
+SEND = {"gui": (("hop", "id"), {}, {})}
+ROUTES = {**READ, **DRAFT, **SEND}
+NEEDS = {**dict.fromkeys(READ, "doc"), **dict.fromkeys(DRAFT, "nhap"), **dict.fromkeys(SEND, "gui")}
 
 
 def to_argv(cmd: str, args: Any) -> list[str]:
@@ -67,6 +70,7 @@ def log(line: str) -> None:
 
 
 def make_handler(config: Config, runner: Callable[..., tuple[int, dict]] = core.run) -> type[BaseHTTPRequestHandler]:
+    uploads = threading.BoundedSemaphore(1)
     slots = threading.BoundedSemaphore(MAX_CONCURRENT)
 
     class Handler(BaseHTTPRequestHandler):
@@ -100,9 +104,9 @@ def make_handler(config: Config, runner: Callable[..., tuple[int, dict]] = core.
             cmd = self.path.removeprefix("/v1/") if self.path.startswith("/v1/") else ""
             if cmd not in ROUTES:
                 return self.reply(404, {"error": "lệnh cho phép: " + ", ".join(ROUTES)})
-            if cmd in DRAFT and "nhap" not in key.rights:
+            if NEEDS[cmd] not in key.rights:
                 log(f"{key.name} {cmd} 403")
-                return self.reply(403, {"error": "key này chỉ được đọc, không được lưu nháp"})
+                return self.reply(403, {"error": f"key này không có quyền {NEEDS[cmd]}"})
             status, result = self.execute(cmd, key)
             log(f"{key.name} {cmd} {status} tong={result.get('tong', '-')} loi_hop={len(result.get('loi', []))}")
             self.reply(status, result)
@@ -111,10 +115,25 @@ def make_handler(config: Config, runner: Callable[..., tuple[int, dict]] = core.
             length = self.headers.get("Content-Length") or "0"
             if not (length.isascii() and length.isdigit()) or self.headers.get("Transfer-Encoding"):
                 return 400, {"error": "cần Content-Length"}
-            if int(length) > MAX_BODY_BYTES:
+            size = int(length)
+            if size > (MAX_UPLOAD_BYTES if cmd in DRAFT else MAX_BODY_BYTES):
+                self.close_connection = True
                 return 413, {"error": "thân quá lớn"}
+            if size <= MAX_BODY_BYTES and cmd not in SEND:
+                return self.work(cmd, key, size)
+            if not uploads.acquire(blocking=False):  # mỗi lượt có file 15 MB tốn khoảng 250 MB RAM
+                self.close_connection = True
+                return 503, {"error": "đang có lượt đính file hoặc gửi khác, lượt này chưa làm gì, thử lại sau vài giây"}
             try:
-                argv = to_argv(cmd, json.loads(self.rfile.read(int(length)) or b"{}"))
+                return self.work(cmd, key, size)
+            finally:
+                uploads.release()
+
+        def work(self, cmd: str, key, size: int) -> tuple[int, dict]:
+            try:
+                args = json.loads(self.rfile.read(size) or b"{}")
+                files = core.read_files(args.pop("file_kem")) if cmd in DRAFT and isinstance(args, dict) and "file_kem" in args else []
+                argv = to_argv(cmd, args)
             except core.UsageError as err:
                 return 400, {"error": str(err)}
             except (ValueError, RecursionError):
@@ -122,7 +141,7 @@ def make_handler(config: Config, runner: Callable[..., tuple[int, dict]] = core.
             if not slots.acquire(blocking=False):
                 return 503, {"error": "đang có nhiều lượt đọc mail, thử lại sau vài giây"}
             try:
-                return runner(argv, config.accounts_for(key))
+                return runner(argv, config.accounts_for(key), files=files)
             finally:
                 slots.release()
 
@@ -139,6 +158,10 @@ class Server(ThreadingHTTPServer):
 def main() -> int:
     try:
         config = load(os.environ)
+        limit = os.environ.get("MAX_SENDS_PER_DAY") or "20"
+        if not (limit.isascii() and limit.isdigit()):
+            raise ConfigError("MAX_SENDS_PER_DAY: cần một số")
+        core.SENDS.per_day = int(limit)
     except ConfigError as err:
         print(f"cấu hình sai: {err}", file=sys.stderr)
         return 2

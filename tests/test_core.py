@@ -1,11 +1,16 @@
 """Test lõi với IMAP giả, dữ liệu bịa. Chạy: python3 -m unittest discover tests"""
+import base64
+import concurrent.futures
 import datetime as dt
 import email
 import email.policy
 import json
 import re
+import smtplib
+import threading
 import time
 import unittest
+from unittest import mock
 
 from mailgw import core as m
 
@@ -25,6 +30,8 @@ def raw(subject="Báo giá", body="Chào anh", sender="Lan <lan@x.test>", to="me
 
 class Fake:
     mails, log, fail_login = {}, [], set()  # uid -> (raw, internaldate, flags)
+    drafts, sent = set(), set()  # uid đang ở Thư nháp · Message-ID đã gửi
+    folder = move_fails = None
 
     def __init__(self, *a, **k):
         self.literal = None
@@ -39,22 +46,33 @@ class Fake:
 
     def list(self):
         return "OK", [b'(\\HasNoChildren) "/" "INBOX"', b'(\\All \\HasNoChildren) "/" "[Gmail]/T&AOo-t c&AOo-"',
-                      b'(\\Drafts \\HasNoChildren) "/" "[Gmail]/Drafts"']
+                      b'(\\Drafts \\HasNoChildren) "/" "[Gmail]/Drafts"', b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"']
 
     def select(self, folder, readonly=False):
         self.log.append(("select", folder, readonly))
+        self.folder = folder
         return "OK", [b"1"]
 
     def append(self, folder, flags, date, data):
         self.log.append(("append", folder, flags, data))
-        return "OK", []
+        self.mails[b"77"] = (data, b"23-Dec-2026 01:00:00 +0000", b"\\Draft")
+        self.drafts.add(b"77")
+        return "OK", [b"[APPENDUID 5 77] (Success)"]
 
     def uid(self, verb, *args):
         self.log.append((verb, args, self.literal))
-        self.literal = None
+        raw_query, self.literal = self.literal or b"", None
+        if verb == "MOVE":
+            assert "Drafts" in self.folder and "Trash" in args[1]
+            if Fake.move_fails:
+                return "NO", []
+            self.drafts.discard(args[0].encode())
+            return "OK", []
         if verb == "SEARCH":
             if args[0] == "X-GM-MSGID":
-                return "OK", [b" ".join(u for u in self.mails if u == args[1].encode())]
+                return "OK", [b" ".join(u for u in self.mails if u == args[1].encode() and ("Drafts" not in self.folder or u in self.drafts))]
+            if raw_query.startswith(b"rfc822msgid:"):
+                return "OK", [b"9" if raw_query[12:].decode() in self.sent else b""]
             return "OK", [b" ".join(self.mails)]
         assert verb == "FETCH"
         out = []
@@ -65,8 +83,120 @@ class Fake:
         return "OK", out
 
 
+class FakeSmtp:
+    fail, out, refuse, hold = None, [], {}, None
+
+    def __init__(self, host, port, timeout):
+        if self.fail == "connect":
+            raise OSError("x")
+
+    def login(self, user, pw):
+        if self.fail == "login":
+            raise smtplib.SMTPAuthenticationError(535, b"bimatbimatbimat")
+
+    def sendmail(self, sender, to, data):
+        if isinstance(self.fail, Exception):
+            raise self.fail
+        if self.hold:
+            self.hold.wait(5)
+        self.out.append((sender, to, data))
+        return self.refuse
+
+    def close(self):
+        pass
+
+
+class Gui(unittest.TestCase):
+    def setUp(self):
+        body = raw("Báo giá", "Dòng 1\nMessage-ID: trong thân", to="lan@x.test, Hai <hai@x.test>", extra="Cc: ba@x.test\nBcc: kin@x.test")
+        Fake.mails = {b"11": (raw(), b"23-Dec-2026 01:00:00 +0000", b""), b"55": (body, b"23-Dec-2026 01:00:00 +0000", b"\\Draft")}
+        Fake.log, Fake.fail_login, Fake.drafts, Fake.sent, Fake.move_fails = [], set(), {b"55"}, set(), None
+        FakeSmtp.fail, FakeSmtp.out, FakeSmtp.refuse, FakeSmtp.hold = None, [], {}, None
+        self.sends = m.Sends()
+
+    def gui(self, msgid="55", sends=None):
+        return m.run(["gui", "a", msgid], {"a": ACC["a"]}, NOW, Fake, smtp=FakeSmtp, sends=sends or self.sends)[1]
+
+    def test_gui_dung_nhap(self):
+        r = self.gui()
+        self.assertEqual((r["ket_qua"], r["bcc"]), ("da_gui", "kin@x.test"))
+        (sender, to, data), = FakeSmtp.out
+        self.assertEqual((sender, to), ("me@pandify.test", ["lan@x.test", "hai@x.test", "ba@x.test", "kin@x.test"]))
+        got = email.message_from_bytes(data, policy=email.policy.default)
+        self.assertEqual((got["Message-ID"], got["Bcc"], got["Cc"], got["Subject"]), ("<nhap-55@pandify.test>", None, "ba@x.test", "Báo giá"))
+        self.assertEqual(len(got.get_all("Date")), 1)
+        self.assertIn("Message-ID: trong thân", got.get_content())
+        self.assertNotIn(b"kin@x.test", data)
+        self.assertNotIn(b"55", Fake.drafts)
+
+    def test_khong_gui_mail_ngoai_thu_nhap(self):
+        self.assertIn("không còn", self.gui("11")["error"])
+        self.assertEqual(FakeSmtp.out, [])
+
+    def test_khong_gui_trung(self):
+        Fake.move_fails = True
+        self.assertIn("đừng gửi lại", self.gui()["ghi_chu"])
+        for again in ("55", "055"):
+            self.assertIn("error", self.gui(again))
+        Fake.sent = {"nhap-55@pandify.test"}  # app khởi động lại: bộ nhớ trống, dò trong hộp
+        self.assertIn("đã gửi", self.gui(sends=m.Sends())["error"])
+        self.assertEqual(len(FakeSmtp.out), 1)
+
+    def test_hai_lan_bam_cung_luc(self):
+        FakeSmtp.hold = threading.Event()
+        with concurrent.futures.ThreadPoolExecutor(4) as pool:
+            jobs = [pool.submit(self.gui) for _ in range(4)]
+            time.sleep(0.2)
+            FakeSmtp.hold.set()
+            results = [j.result() for j in jobs]
+        self.assertEqual((len(FakeSmtp.out), sum("error" in r for r in results)), (1, 3))
+
+    def test_chac_chan_chua_gui_thi_cho_gui_lai(self):
+        for fail in ("connect", "login", smtplib.SMTPRecipientsRefused({}), smtplib.SMTPDataError(552, b"x"), smtplib.SMTPSenderRefused(550, b"x", "a")):
+            FakeSmtp.fail = fail
+            r = self.gui()
+            self.assertIn("chưa gửi", r["error"])
+            self.assertNotIn("chua_ro", r)
+            self.assertNotIn("bimat", json.dumps(r))
+        FakeSmtp.fail = None
+        self.assertEqual((self.gui()["ket_qua"], self.sends.count), ("da_gui", 1))
+
+    def test_dut_giua_chung_la_chua_ro(self):
+        FakeSmtp.fail = smtplib.SMTPServerDisconnected("x")
+        self.assertTrue(self.gui()["chua_ro"])
+        FakeSmtp.fail = None
+        self.assertIn("error", self.gui())
+        self.assertEqual((FakeSmtp.out, b"55" in Fake.drafts), ([], True))
+
+    def test_nguoi_nhan_khong_doc_duoc_thi_khong_gui(self):
+        with mock.patch.object(m, "header", lambda msg, n: m.UNREADABLE if n == "Bcc" else str(msg.get(n) or "")):
+            self.assertIn("chưa gửi", self.gui()["error"])
+        self.assertEqual(FakeSmtp.out, [])
+
+    def test_tran_moi_ngay_va_dia_chi_bi_tu_choi(self):
+        self.assertIn("đã đủ 0", self.gui(sends=m.Sends(0))["error"])
+        FakeSmtp.refuse = {"hai@x.test": (550, b"x")}
+        self.assertIn("hai@x.test", self.gui()["canh_bao"])
+
+    def test_nhap_kem_file_roi_gui(self):
+        files = m.read_files([{"ten": "Báo giá.pdf", "du_lieu": base64.b64encode(b"%PDF\n.\n" * 99).decode()}, {"ten": "a.eml", "du_lieu": "YQ=="}])
+        r = m.run(["nhap-moi", "a", "lan@x.test", "Gửi file", "Chào"], {"a": ACC["a"]}, NOW, Fake, files=files)[1]
+        self.assertEqual((r["id"], r["file_kem"]), ("77", ["Báo giá.pdf", "a.eml"]))
+        self.assertEqual(self.gui(r["id"])["file_kem"], ["Báo giá.pdf", "a.eml"])
+        parts = list(email.message_from_bytes(FakeSmtp.out[0][2], policy=email.policy.default).iter_attachments())
+        self.assertEqual((parts[0].get_filename(), parts[0].get_content(), parts[0].get_content_type()), ("Báo giá.pdf", b"%PDF\n.\n" * 99, "application/pdf"))
+
+    def test_file_kem_sai(self):
+        ok = {"ten": "a.pdf", "du_lieu": "YQ=="}
+        for bad in ("x", [ok] * 11, [{**ok, "ten": "../a"}], [{**ok, "ten": ".env"}], [{**ok, "du_lieu": "@@"}], [{**ok, "du_lieu": ""}],
+                    [{"ten": "a"}], [{**ok, "ten": "a\r\nBcc: x@y.z"}], [{**ok, "du_lieu": 1}]):
+            with self.assertRaises(m.UsageError):
+                m.read_files(bad)
+
+
 class MailDoc(unittest.TestCase):
     def setUp(self):
+        Fake.drafts, Fake.sent = set(), set()
         Fake.mails, Fake.log, Fake.fail_login = {b"11": (raw(), b"23-Dec-2026 01:00:00 +0000", b"")}, [], set()
 
     def call(self, *argv, accounts=None):
@@ -84,7 +214,8 @@ class MailDoc(unittest.TestCase):
     def test_khong_co_duong_gui_hay_xoa(self):
         with open(m.__file__, encoding="utf-8") as fh:
             src = fh.read()
-        self.assertIsNone(re.search(r"smtplib|STORE|EXPUNGE|\.store\(|\.expunge\(|\.copy\(|MOVE", src))
+        self.assertIsNone(re.search(r"STORE|EXPUNGE|\.store\(|\.expunge\(|\.copy\(|send_message", src))
+        self.assertEqual((src.count('"MOVE"'), src.count(".sendmail(")), (1, 1))
 
     def test_moi(self):
         Fake.mails[b"9"] = (raw("Cũ"), b"20-Dec-2026 01:00:00 +0000", b"\\Seen")
