@@ -279,6 +279,13 @@ class MailDoc(unittest.TestCase):
         r = self.call("cho", "toi", "--hop", "a", accounts=ACC)
         self.assertEqual({x["id"] for x in r["mail"]}, {"1", "6"})
 
+    def test_mail_may_gui(self):
+        for sender, subject, auto in (("VCBDigibank@info.bank.test", "Biên lai", True), ("mbebanking@bank.test", "Thong bao giao dich thanh cong", True),
+                                      ("support@san.test", "Daily Confirmation", True), ("support@vps.test", "Invoice #97706: Created", True),
+                                      ("support@vps.test", "Re: máy chủ của anh", False), ("Ngọc <ngoc@vnpay.test>", "[VNPAY] Thông tin tích hợp", False),
+                                      ("Lan <lan@gmail.test>", "Biên lai chuyển khoản tiền cọc", False), ("info@ncc.test", "Báo giá", False), ("billing@ncc.test", "Re: Invoice #12", False)):
+            self.assertEqual(m.is_auto(m.parse(raw(subject, sender=sender))), auto, (sender, subject))
+
     def test_cho_dut_mang_giua_chung_thi_bao_loi(self):
         for err in (OSError("x"), m.imaplib.IMAP4.abort("x")):
             with mock.patch.object(m.Box, "answered_state", side_effect=err):

@@ -77,7 +77,10 @@ _INTERNALDATE_RE = re.compile(rb'INTERNALDATE "([^"]+)"')
 _MSGID_RE = re.compile(rb"X-GM-MSGID (\d+)")
 _THRID_RE = re.compile(rb"X-GM-THRID (\d+)")
 _AUTO_SENDER_RE = re.compile(r"(no|not|do.?not|never)[._-]?reply|noreply|mailer-daemon|postmaster|bounce|notif|newsletter|news@|alerts?@|updates?[@-]|"
-                             r"automated|digest|calendar-|receipts?@|invoice\+")
+                             r"automated|digest|calendar-|receipts?@|invoice\+|e?banking|digibank|@(info|news|mailer|smailer\d*)\.")
+# Ngân hàng, sàn, nhà cung cấp gửi máy mà không gắn header: nhận qua đầu tiêu đề (đã bỏ dấu), đo trên mail thật 28/12.
+# Không thêm "biên lai", "hoá đơn": khách thật gửi biên lai chuyển khoản cũng đặt tiêu đề như vậy.
+_AUTO_SUBJECT_RE = re.compile(r"(thong bao (giao dich|thong tin giao dich|tiep nhan|bien dong)|daily confirmation|invoice #\d+: )")
 _WAITING_RE = re.compile(r"\?|bao gia|de xuat|hop dong|phu luc|proposal|quot(e|ation)|contract|invoice|xac nhan giup|cho (em|anh|minh) (biet|xin)|phan hoi")
 _QUOTE_RE = re.compile(r"\n\nVào \d\d:\d\d \d\d/\d\d/\d{4}, [^\n]* viết:\n(?:>|$)")
 _UID_RE = re.compile(rb"\bUID (\d+)")
@@ -522,12 +525,12 @@ def rows_of(box: Box, fetched: list[tuple[bytes, bytes]]) -> list[dict]:
 
 
 def is_auto(msg: EmailMessage) -> bool:
-    """Mail máy gửi: bản tin, thông báo, biên lai. Dựa vào header và địa chỉ, không đọc nội dung."""
+    """Mail máy gửi: bản tin, thông báo, biên lai. Dựa vào header, địa chỉ và đầu tiêu đề, không đọc nội dung."""
     if any(msg.get(n) for n in ("List-Unsubscribe", "List-Id")):
         return True
     if header(msg, "Auto-Submitted").casefold() not in ("", "no") or header(msg, "Precedence").casefold() in ("bulk", "list", "junk"):
         return True
-    return any(_AUTO_SENDER_RE.search(a.casefold()) for a in _addrs(msg, "From"))
+    return bool(_AUTO_SUBJECT_RE.match(fold(header(msg, "Subject")))) or any(_AUTO_SENDER_RE.search(a.casefold()) for a in _addrs(msg, "From"))
 
 
 def summary(box: Box, meta: bytes, msg: EmailMessage) -> dict:
