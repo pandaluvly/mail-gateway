@@ -26,14 +26,19 @@ READ = {
     "moi": ((), {"hop": "--hop", "gio": "--gio", "limit": "--limit"}, {"chua_doc": "--chua-doc", "tat_ca": "--tat-ca"}),
     "tim": (("q",), {"hop": "--hop", "limit": "--limit"}, {}),
     "doc": (("hop", "id"), {}, {}),
+    "file": (("hop", "id", "so"), {}, {}),
+    "cho": (("chieu",), {"hop": "--hop", "ngay": "--ngay"}, {}),
 }
 DRAFT = {
     "nhap-tra-loi": (("hop", "id", "noi_dung"), {}, {"cc_het": "--cc-het"}),
     "nhap-moi": (("hop", "toi", "tieu_de", "noi_dung"), {"cc": "--cc"}, {}),
+    "nhap-sua": (("hop", "id", "noi_dung"), {"tieu_de": "--tieu-de"}, {"bo_file_cu": "--bo-file-cu"}),
 }
 SEND = {"gui": (("hop", "id"), {}, {})}
-ROUTES = {**READ, **DRAFT, **SEND}
-NEEDS = {**dict.fromkeys(READ, "doc"), **dict.fromkeys(DRAFT, "nhap"), **dict.fromkeys(SEND, "gui")}
+TIDY = {"don": (("hop", "ids", "viec"), {"nhan": "--nhan"}, {})}
+ROUTES = {**READ, **DRAFT, **SEND, **TIDY}
+HEAVY = {*SEND, "file", "nhap-sua"}  # có thể kéo cả mail 25 MB: từng lượt một
+NEEDS = {**dict.fromkeys(READ, "doc"), **dict.fromkeys(DRAFT, "nhap"), **dict.fromkeys(SEND, "gui"), **dict.fromkeys(TIDY, "don")}
 
 
 def to_argv(cmd: str, args: Any) -> list[str]:
@@ -119,11 +124,11 @@ def make_handler(config: Config, runner: Callable[..., tuple[int, dict]] = core.
             if size > (MAX_UPLOAD_BYTES if cmd in DRAFT else MAX_BODY_BYTES):
                 self.close_connection = True
                 return 413, {"error": "thân quá lớn"}
-            if size <= MAX_BODY_BYTES and cmd not in SEND:
+            if size <= MAX_BODY_BYTES and cmd not in HEAVY:
                 return self.work(cmd, key, size)
             if not uploads.acquire(blocking=False):  # mỗi lượt có file 15 MB tốn khoảng 250 MB RAM
                 self.close_connection = True
-                return 503, {"error": "đang có lượt đính file hoặc gửi khác, lượt này chưa làm gì, thử lại sau vài giây"}
+                return 503, {"error": "đang có lượt đính, tải file hoặc gửi khác, lượt này chưa làm gì, thử lại sau vài giây"}
             try:
                 return self.work(cmd, key, size)
             finally:

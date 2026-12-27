@@ -1,6 +1,6 @@
-"""Lõi đọc mail, lưu nháp qua IMAP, gửi một nháp có sẵn qua SMTP. KHÔNG gửi được nội dung chưa nằm trong Thư nháp.
+"""Lõi đọc mail, lưu nháp, dọn hộp qua IMAP, gửi một nháp có sẵn qua SMTP. KHÔNG gửi được nội dung chưa nằm trong Thư nháp.
 
-Đọc bằng EXAMINE + BODY.PEEK (không đánh dấu đã đọc). Ghi: APPEND vào thư mục Nháp; gửi xong chuyển đúng nháp đó vào Thùng rác.
+Đọc bằng EXAMINE + BODY.PEEK (không đánh dấu đã đọc). Ghi: APPEND vào thư mục Nháp; gửi hoặc sửa xong chuyển đúng nháp đó vào Thùng rác; lệnh `don` đổi cờ đã đọc và nhãn. Không xoá mail.
 Dùng phần mở rộng IMAP của Gmail (X-GM-RAW, X-GM-MSGID) nên chỉ nối hộp Gmail/Google Workspace. Chỉ dùng thư viện chuẩn.
 """
 from __future__ import annotations
@@ -10,6 +10,7 @@ import base64
 import concurrent.futures
 import datetime as dt
 import email
+import email.headerregistry
 import email.policy
 import email.utils
 import html.parser
@@ -38,6 +39,8 @@ UPLOAD_TIMEOUT_S = 120  # tính cho CẢ lượt đẩy dữ liệu; 14 MB lên 
 MAX_FILES = 10
 MAX_FILES_BYTES = 15 * 1024 * 1024  # Gmail nhận tối đa 25 MB sau khi mã hoá base64
 MAX_RECIPIENTS = 20
+MAX_TIDY = 50
+MAX_THREADS = 40
 UNREADABLE = "(không đọc được)"
 MASK = "[mã đã ẩn]"
 
@@ -72,6 +75,11 @@ _AFTER_IS_RE = re.compile(r"((?:password|passcode|code|pin|otp|mật khẩu|mã)
 _URL_RE = re.compile(r"\b(?:https?://|www\.)[^\s<>\"']+", re.IGNORECASE)
 _INTERNALDATE_RE = re.compile(rb'INTERNALDATE "([^"]+)"')
 _MSGID_RE = re.compile(rb"X-GM-MSGID (\d+)")
+_THRID_RE = re.compile(rb"X-GM-THRID (\d+)")
+_AUTO_SENDER_RE = re.compile(r"(no|not|do.?not|never)[._-]?reply|noreply|mailer-daemon|postmaster|bounce|notif|newsletter|news@|alerts?@|updates?[@-]|"
+                             r"automated|digest|calendar-|receipts?@|invoice\+")
+_WAITING_RE = re.compile(r"\?|bao gia|de xuat|hop dong|phu luc|proposal|quot(e|ation)|contract|invoice|xac nhan giup|cho (em|anh|minh) (biet|xin)|phan hoi")
+_QUOTE_RE = re.compile(r"\n\nVào \d\d:\d\d \d\d/\d\d/\d{4}, [^\n]* viết:\n(?:>|$)")
 _UID_RE = re.compile(rb"\bUID (\d+)")
 _FLAGS_RE = re.compile(rb"FLAGS \(([^)]*)\)")
 _APPENDUID_RE = re.compile(rb"APPENDUID \d+ (\d+)")
@@ -130,6 +138,29 @@ def _msgid(value: str) -> str:
     if not re.fullmatch(r"[0-9]{1,20}", value):
         raise UsageError("id mail phải là số, lấy từ lệnh moi hoặc tim")
     return str(int(value))  # một mail một cách viết: "007" và "7" không được thành hai lượt gửi
+
+
+def _msgids(value: str) -> list[str]:
+    ids = list(dict.fromkeys(_msgid(v.strip()) for v in value.split(",")))
+    if len(ids) > MAX_TIDY:
+        raise UsageError(f"tối đa {MAX_TIDY} mail mỗi lần")
+    return ids
+
+
+def _choice(*allowed: str):
+    def parse(value: str) -> str:
+        if value not in allowed:
+            raise UsageError("cần một trong: " + ", ".join(allowed))
+        return value
+    return parse
+
+
+def _label(value: str) -> str:
+    value = _line(100)(value)
+    # Nhãn hệ thống (\\Trash, \\Spam, [Gmail]/…, INBOX) là đường xoá hoặc giấu mail.
+    if value.startswith(("\\", "[")) or value.casefold().split("/")[0] in ("inbox", "trash", "spam", "bin", "sent", "drafts", "all mail"):
+        raise UsageError("không dùng được tên nhãn này")
+    return value
 
 
 def _addresses(value: str) -> str:
@@ -197,6 +228,29 @@ def build_parser() -> _Parser:
     nhap.add_argument("tieu_de", type=_line(200))
     nhap.add_argument("noi_dung", type=_body)
     nhap.add_argument("--cc", type=_addresses)
+
+    sua = sub.add_parser("nhap-sua", add_help=False)
+    sua.add_argument("hop", type=_line(40))
+    sua.add_argument("id", type=_msgid)
+    sua.add_argument("noi_dung", type=_body)
+    sua.add_argument("--tieu-de", type=_line(200))
+    sua.add_argument("--bo-file-cu", action="store_true")
+
+    file = sub.add_parser("file", add_help=False)
+    file.add_argument("hop", type=_line(40))
+    file.add_argument("id", type=_msgid)
+    file.add_argument("so", type=_positive(20))
+
+    cho = sub.add_parser("cho", add_help=False)
+    cho.add_argument("chieu", type=_choice("toi", "ho"))
+    cho.add_argument("--hop", type=_line(40))
+    cho.add_argument("--ngay", type=_positive(30), default=3)
+
+    don = sub.add_parser("don", add_help=False)
+    don.add_argument("hop", type=_line(40))
+    don.add_argument("ids", type=_msgids)
+    don.add_argument("viec", type=_choice(*TIDY))
+    don.add_argument("--nhan", type=_label)
 
     gui = sub.add_parser("gui", add_help=False)
     gui.add_argument("hop", type=_line(40))
@@ -327,6 +381,7 @@ def attachments(msg: EmailMessage) -> list[str]:
 class Box:
     def __init__(self, name: str, account: dict, factory: Callable[..., Any]):
         self.name, self.address = name, account["email"]
+        self.sender, self.signature = account.get("ten_gui") or "", account.get("chu_ky") or ""
         self.conn = factory("imap.gmail.com", 993, timeout=IMAP_TIMEOUT_S)
         try:
             self.conn.login(account["email"], account["password"])
@@ -378,13 +433,28 @@ class Box:
         """(dòng thông tin, mail thô). Chưa phân tích ở đây: mail méo có thể ném lỗi ngay lúc phân tích."""
         if not uids:
             return []
-        data = self._ok(self.conn.uid("FETCH", b",".join(uids).decode(), f"(UID X-GM-MSGID INTERNALDATE FLAGS {body})"))
+        data = self._ok(self.conn.uid("FETCH", b",".join(uids).decode(), f"(UID X-GM-MSGID X-GM-THRID INTERNALDATE FLAGS {body})"))
         out = []
         for i, item in enumerate(data):
             if isinstance(item, tuple):
                 tail = data[i + 1] if i + 1 < len(data) and isinstance(data[i + 1], bytes) else b""
                 out.append((item[0] + b" " + tail, item[1]))
         return out
+
+    def answered_state(self, thread: str) -> tuple[Optional[str], str]:
+        """(id, địa chỉ gửi) của mail mới nhất trong luồng, không tính nháp. Cần đang mở thư mục Tất cả thư."""
+        uids = (self._ok(self.conn.uid("SEARCH", "X-GM-THRID", thread))[0] or b"").split()
+        rows = self.fetch(sorted(uids, key=int)[-6:], "BODY.PEEK[HEADER.FIELDS (FROM)]")
+        for meta, raw in sorted(rows, key=lambda r: _when(r[0]) or dt.datetime.min.replace(tzinfo=VN), reverse=True):
+            flags, msgid = _FLAGS_RE.search(meta), _MSGID_RE.search(meta)
+            if flags and b"\\Draft" in flags.group(1) or not msgid:
+                continue
+            sender = _addrs(parse(raw), "From")
+            return msgid.group(1).decode(), sender[0].casefold() if sender else ""
+        return None, ""
+
+    def store(self, uids: list[bytes], change: str, value: str) -> None:
+        self._ok(self.conn.uid("STORE", b",".join(uids).decode(), change, value))
 
     def full(self, msgid: str) -> tuple[bytes, EmailMessage]:
         meta, raw = self.raw(self.by_msgid(msgid))
@@ -451,6 +521,15 @@ def rows_of(box: Box, fetched: list[tuple[bytes, bytes]]) -> list[dict]:
     return out
 
 
+def is_auto(msg: EmailMessage) -> bool:
+    """Mail máy gửi: bản tin, thông báo, biên lai. Dựa vào header và địa chỉ, không đọc nội dung."""
+    if any(msg.get(n) for n in ("List-Unsubscribe", "List-Id")):
+        return True
+    if header(msg, "Auto-Submitted").casefold() not in ("", "no") or header(msg, "Precedence").casefold() in ("bulk", "list", "junk"):
+        return True
+    return any(_AUTO_SENDER_RE.search(a.casefold()) for a in _addrs(msg, "From"))
+
+
 def summary(box: Box, meta: bytes, msg: EmailMessage) -> dict:
     when, msgid, flags = _when(meta), _MSGID_RE.search(meta), _FLAGS_RE.search(meta)
     subject, text, masked = readable(msg)
@@ -459,6 +538,10 @@ def summary(box: Box, meta: bytes, msg: EmailMessage) -> dict:
            "tu": header(msg, "From")[:150], "chua_doc": b"\\Seen" not in (flags.group(1) if flags else b"")}
     if masked:
         row["an_ma"] = True
+    if is_auto(msg):
+        row["tu_dong"] = True
+    if attachments(msg):
+        row["file_kem"] = attachments(msg)
     return {**row, "tieu_de": subject[:200], "trich": re.sub(r"\s+", " ", text)[:SNIPPET_CHARS]}
 
 
@@ -499,6 +582,10 @@ def _each(accounts: dict, args, factory, work: Callable[[Box], tuple[int, list[d
             rows += found[1]
     if errors and len(errors) == len(names):
         raise GateError("; ".join(errors))
+    own = [a["email"].casefold() for a in accounts.values()]
+    for row in rows:
+        if any(re.search(r"(?:^|<)" + re.escape(address) + r">?$", row["tu"].casefold()) for address in own):
+            row["cua_minh"] = True
     rows.sort(key=lambda r: r["luc"] or "", reverse=True)
     result = {"tong": total, "tra_ve": len(rows), "da_xem_hop": names, "mail": rows}
     if errors:
@@ -516,7 +603,7 @@ def _known(accounts: dict, name: str) -> str:
 
 
 def cmd_hop(accounts, args, now, factory) -> dict:
-    rows = [{"ten": k, "email": v["email"]} for k, v in accounts.items()]
+    rows = [{"ten": k, "email": v["email"], **({"ten_gui": v["ten_gui"]} if v.get("ten_gui") else {})} for k, v in accounts.items()]
     if args.kiem:  # đăng nhập thử từng hộp
         for row, (_, error) in zip(rows, _try_all(list(accounts), accounts, factory, lambda box: box.folder(b"\\Drafts"))):
             row["ket_noi"] = error or "ok"
@@ -578,7 +665,7 @@ def cmd_doc(accounts, args, now, factory) -> dict:
 
 def _draft(box: Box, to: str, cc: str, subject: str, body: str, files: list[tuple[str, bytes]]) -> EmailMessage:
     msg = EmailMessage(policy=email.policy.SMTP)
-    msg["From"] = box.address
+    msg["From"] = email.headerregistry.Address(box.sender, addr_spec=box.address) if box.sender else box.address
     msg["To"] = to
     if cc:
         msg["Cc"] = cc
@@ -592,6 +679,10 @@ def _draft(box: Box, to: str, cc: str, subject: str, body: str, files: list[tupl
         main, sub = kind.split("/", 1) if not kind.startswith(("message/", "multipart/")) else ("application", "octet-stream")
         msg.add_attachment(data, maintype=main, subtype=sub, filename=name)
     return msg
+
+
+def signed(box: Box, body: str) -> str:
+    return f"{body}\n\n{box.signature}" if box.signature and not body.rstrip().endswith(box.signature) else body
 
 
 def _saved(box: Box, msg: EmailMessage, draft_id: Optional[str]) -> dict:
@@ -622,7 +713,9 @@ def cmd_nhap_tra_loi(accounts, args, now, factory) -> dict:
         cc = [a for a in _addrs(orig, "To", "Cc") if a.casefold() not in taken] if args.cc_het else []
         when = _when(meta)
         quote = "\n".join("> " + line for line in text[:MAX_QUOTE_CHARS].splitlines())
-        body = f"{args.noi_dung}\n\nVào {when:%H:%M %d/%m/%Y}, {header(orig, 'From')} viết:\n{quote}" if when else args.noi_dung
+        body = signed(box, args.noi_dung)
+        if when:
+            body += f"\n\nVào {when:%H:%M %d/%m/%Y}, {header(orig, 'From')} viết:\n{quote}"
         title = subject if re.match(r"(?i)re\s*:", subject) else f"Re: {subject}"
         msg = _draft(box, ", ".join(to), ", ".join(cc), title.strip(), body, args.files)
         orig_id = header(orig, "Message-ID")
@@ -641,8 +734,169 @@ def cmd_nhap_tra_loi(accounts, args, now, factory) -> dict:
 
 def cmd_nhap_moi(accounts, args, now, factory) -> dict:
     def work(box: Box) -> dict:
-        msg = _draft(box, args.toi, args.cc or "", args.tieu_de, args.noi_dung, args.files)
+        msg = _draft(box, args.toi, args.cc or "", args.tieu_de, signed(box, args.noi_dung), args.files)
         return _saved(box, msg, box.save_draft(msg))
+    return _with_box(accounts, args, factory, work)
+
+
+def file_parts(msg: EmailMessage) -> list[EmailMessage]:
+    """Cùng thứ tự với attachments()."""
+    return [part for part in msg.walk() if part.get_filename()][:20]
+
+
+def cmd_file(accounts, args, now, factory) -> dict:
+    def work(box: Box) -> dict:
+        _, msg = box.full(args.id)
+        parts = file_parts(msg)
+        if args.so > len(parts):
+            raise GateError(f"mail này có {len(parts)} file kèm")
+        part = parts[args.so - 1]
+        data = part.get_payload(decode=True)
+        if not data:
+            raise GateError("file kèm này rỗng hoặc là mail lồng, anh mở Gmail xem")
+        if len(data) > MAX_FILES_BYTES:
+            raise GateError(f"file quá {MAX_FILES_BYTES // 1024 // 1024} MB, anh mở Gmail tải")
+        return {"hop": box.name, "id": args.id, "so": args.so, "ten": attachments(msg)[args.so - 1], "loai": part.get_content_type(),
+                "co": len(data), "du_lieu": base64.b64encode(data).decode("ascii")}
+    return _with_box(accounts, args, factory, work)
+
+
+def cmd_cho(accounts, args, now, factory) -> dict:
+    """chieu=toi: mail người thật gửi mình mà mình chưa trả lời. chieu=ho: mail mình gửi, quá `ngay` ngày họ chưa trả lời."""
+    mine = {a["email"].casefold() for a in accounts.values()}
+
+    def work(box: Box):
+        if args.chieu == "toi":
+            box.open("INBOX")
+            uids = box.search(f"newer_than:{args.ngay}d -category:promotions -category:social")
+        else:
+            box.open(box.folder(b"\\Sent"))
+            uids = box.search(f"older_than:{args.ngay}d newer_than:{args.ngay + 14}d")
+        latest = {}
+        for meta, raw in box.fetch(sorted(uids, key=int)[-MAX_THREADS * 2:], f"BODY.PEEK[]<0.{SNIPPET_BYTES}>"):
+            thread, flags = _THRID_RE.search(meta), _FLAGS_RE.search(meta)
+            if thread and not (flags and b"\\Draft" in flags.group(1)) and (thread.group(1) not in latest or (_when(meta) or now) >= (_when(latest[thread.group(1)][0]) or now)):
+                latest[thread.group(1)] = (meta, raw)
+        box.open(box.folder(b"\\All"))
+        rows = []
+        cut[box.name] = len(uids) > MAX_THREADS * 2 or len(latest) > MAX_THREADS
+        for thread, (meta, raw) in list(latest.items())[-MAX_THREADS:]:
+            row = wanted(box, meta, raw)
+            if row is None:
+                continue
+            last_id, last_sender = box.answered_state(thread.decode())  # lỗi mạng phải thoát ra: im lặng ở đây là báo "không có mail"
+            if (last_sender in mine) == (args.chieu == "ho") and (args.chieu == "toi" or row["id"] == last_id):
+                rows.append(row)  # ho mà id khác: mình vừa viết tiếp trong luồng, chưa tới hạn
+        return len(rows), rows
+
+    def wanted(box: Box, meta: bytes, raw: bytes) -> Optional[dict]:
+        """Hàng kết quả, hoặc None nếu mail này không thuộc diện chờ. Mail méo chỉ mất chính nó."""
+        try:
+            msg = parse(raw)
+            sender = {a.casefold() for a in _addrs(msg, "From")}
+            others = [a for a in _addrs(msg, "To", "Cc") if a.casefold() not in mine]
+            if args.chieu == "toi":
+                return None if is_auto(msg) or sender & mine or not sender else summary(box, meta, msg)
+            if not others or all(_AUTO_SENDER_RE.search(a.casefold()) for a in others):
+                return None
+            if not (attachments(msg) or _WAITING_RE.search(fold(strip_urls(header(msg, "Subject") + "\n" + own_text(msg))))):
+                return None
+            return {**summary(box, meta, msg), "toi": ", ".join(others)[:300]}
+        except Exception:
+            return None
+
+    cut: dict[str, bool] = {}
+    result = {"chieu": args.chieu, "ngay": args.ngay, **_each(accounts, args, factory, work)}
+    if any(cut.values()):
+        result["bi_cat"] = True
+    return result
+
+
+def own_text(msg: EmailMessage) -> str:
+    """Phần mình viết, bỏ trích dẫn: câu hỏi của họ không tính là mình đang chờ."""
+    text = re.split(r"\n\s*(?:On .{5,200}wrote:|Vào .{5,200}(?:viết|đã viết):)", body_text(msg), maxsplit=1, flags=re.DOTALL)[0]
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith(">"))
+
+
+def cmd_nhap_sua(accounts, args, now, factory) -> dict:
+    def work(box: Box) -> dict:
+        uid = box.by_msgid(args.id, b"\\Drafts")
+        _, raw = box.raw(uid)
+        try:
+            old = parse(raw)
+            plain = [p for p in old.walk() if p.get_content_type() == "text/plain" and not p.get_filename()]
+            if any(p.get_content_type() == "text/html" and not p.get_filename() for p in old.walk()) or len(plain) != 1:
+                raise UsageError("nháp này soạn trong Gmail (có định dạng), anh sửa trong Gmail giúp em")
+            files = [] if args.bo_file_cu else [(no_surrogates(str(p.get_filename())), p.get_payload(decode=True)) for p in file_parts(old)]
+            text = plain[0].get_content().replace("\r\n", "\n").rstrip("\n")
+            heads = {n: header(old, n) for n in ("To", "Cc", "Bcc", "Subject", "In-Reply-To", "References")}
+        except UsageError:
+            raise
+        except Exception:
+            raise GateError("nháp hỏng định dạng, chưa sửa; anh mở Gmail xem") from None
+        if UNREADABLE in heads.values() or any(not data for _, data in files):
+            raise GateError("nháp có phần không đọc được, chưa sửa; anh mở Gmail xem")
+        files += args.files
+        if len(files) > MAX_FILES or sum(len(d) for _, d in files) > MAX_FILES_BYTES:
+            raise UsageError(f"quá {MAX_FILES} file hoặc quá {MAX_FILES_BYTES // 1024 // 1024} MB")
+        quote = _QUOTE_RE.search(text)
+        msg = _draft(box, heads["To"], heads["Cc"], args.tieu_de or heads["Subject"],
+                     signed(box, args.noi_dung) + (text[quote.start():] if quote else ""), files)
+        for name in ("Bcc", "In-Reply-To", "References"):
+            if heads[name]:
+                msg[name] = heads[name]
+        result = _saved(box, msg, box.save_draft(msg))
+        result["tieu_de"] = strip_urls(result["tieu_de"])
+        result["thay_cho"] = args.id
+        result["co_trich"] = bool(quote)
+        try:
+            box.trash_draft(uid)
+        except Exception:
+            result["canh_bao"] = "Đã lưu bản mới nhưng bản nháp cũ còn trong Thư nháp, anh xoá giúp."
+        return result
+    return _with_box(accounts, args, factory, work)
+
+
+def utf7_label(name: str) -> str:
+    """Tên nhãn theo modified UTF-7 của IMAP, đặt trong nháy."""
+    out, run = [], ""
+    for ch in name + "\0":
+        if 32 <= ord(ch) < 127 or ch == "\0":
+            if run:
+                out.append("&" + base64.b64encode(run.encode("utf-16-be")).decode().rstrip("=").replace("/", ",") + "-")
+                run = ""
+            out.append("&-" if ch == "&" else "" if ch == "\0" else ch)
+        else:
+            run += ch
+    return '"' + "".join(out).replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+# việc → (lệnh STORE, giá trị; None = nhãn trong --nhan)
+TIDY = {"da-doc": ("+FLAGS.SILENT", "(\\Seen)"), "chua-doc": ("-FLAGS.SILENT", "(\\Seen)"),
+        "luu-tru": ("-X-GM-LABELS", "(\\Inbox)"), "hop-den": ("+X-GM-LABELS", "(\\Inbox)"),
+        "them-nhan": ("+X-GM-LABELS", None), "bo-nhan": ("-X-GM-LABELS", None)}
+
+
+def cmd_don(accounts, args, now, factory) -> dict:
+    change, value = TIDY[args.viec]
+    if (value is None) != bool(args.nhan):
+        raise UsageError("them-nhan và bo-nhan cần nhan; việc khác thì không")
+
+    def work(box: Box) -> dict:
+        box._ok(box.conn.select(box.folder(b"\\All")))
+        found, missing = [], []
+        for msgid in args.ids:
+            uids = (box._ok(box.conn.uid("SEARCH", "X-GM-MSGID", msgid))[0] or b"").split()
+            found += uids[:1]
+            missing += [] if uids else [msgid]
+        if found:
+            box.store(found, change, value or f"({utf7_label(args.nhan)})")
+        result = {"ket_qua": "da_don", "hop": box.name, "viec": args.viec, "so_mail": len(found)}
+        if args.nhan:
+            result["nhan"] = args.nhan
+        if missing:
+            result["canh_bao"] = "không thấy các mail: " + ", ".join(missing)
+        return result
     return _with_box(accounts, args, factory, work)
 
 
@@ -757,7 +1011,7 @@ def cmd_gui(accounts, args, now, factory) -> dict:
 
 
 COMMANDS = {"hop": cmd_hop, "moi": cmd_moi, "tim": cmd_tim, "doc": cmd_doc, "nhap-tra-loi": cmd_nhap_tra_loi,
-            "nhap-moi": cmd_nhap_moi, "gui": cmd_gui}
+            "nhap-moi": cmd_nhap_moi, "nhap-sua": cmd_nhap_sua, "gui": cmd_gui, "file": cmd_file, "cho": cmd_cho, "don": cmd_don}
 
 
 def run(argv: list[str], accounts: dict[str, dict], now: Optional[dt.datetime] = None,

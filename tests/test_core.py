@@ -31,6 +31,7 @@ def raw(subject="Báo giá", body="Chào anh", sender="Lan <lan@x.test>", to="me
 class Fake:
     mails, log, fail_login = {}, [], set()  # uid -> (raw, internaldate, flags)
     drafts, sent = set(), set()  # uid đang ở Thư nháp · Message-ID đã gửi
+    threads, sent_uids = {}, set()  # uid → luồng (mặc định = uid) · uid ở Đã gửi
     folder = move_fails = None
 
     def __init__(self, *a, **k):
@@ -46,7 +47,8 @@ class Fake:
 
     def list(self):
         return "OK", [b'(\\HasNoChildren) "/" "INBOX"', b'(\\All \\HasNoChildren) "/" "[Gmail]/T&AOo-t c&AOo-"',
-                      b'(\\Drafts \\HasNoChildren) "/" "[Gmail]/Drafts"', b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"']
+                      b'(\\Drafts \\HasNoChildren) "/" "[Gmail]/Drafts"', b'(\\HasNoChildren \\Trash) "/" "[Gmail]/Trash"',
+                      b'(\\HasNoChildren \\Sent) "/" "[Gmail]/Sent Mail"']
 
     def select(self, folder, readonly=False):
         self.log.append(("select", folder, readonly))
@@ -68,7 +70,13 @@ class Fake:
                 return "NO", []
             self.drafts.discard(args[0].encode())
             return "OK", []
+        if verb == "STORE":
+            return "OK", []
         if verb == "SEARCH":
+            if args[0] == "X-GM-THRID":
+                return "OK", [b" ".join(u for u in self.mails if self.threads.get(u, u) == args[1].encode())]
+            if "Sent" in self.folder:
+                return "OK", [b" ".join(self.sent_uids)]
             if args[0] == "X-GM-MSGID":
                 return "OK", [b" ".join(u for u in self.mails if u == args[1].encode() and ("Drafts" not in self.folder or u in self.drafts))]
             if raw_query.startswith(b"rfc822msgid:"):
@@ -78,8 +86,8 @@ class Fake:
         out = []
         for uid in args[0].encode().split(b","):
             data, date, flags = self.mails[uid]
-            meta = b'1 (UID %s X-GM-MSGID %s INTERNALDATE "%s" FLAGS (%s) RFC822.SIZE %d' % (uid, uid, date, flags, len(data))
-            out += [(meta + b" BODY[] {%d}" % len(data), data), b")"] if "BODY.PEEK[]" in args[1] else [meta + b")"]
+            meta = b'1 (UID %s X-GM-MSGID %s X-GM-THRID %s INTERNALDATE "%s" FLAGS (%s) RFC822.SIZE %d' % (uid, uid, self.threads.get(uid, uid), date, flags, len(data))
+            out += [(meta + b" BODY[] {%d}" % len(data), data), b")"] if "BODY.PEEK[" in args[1] else [meta + b")"]
         return "OK", out
 
 
@@ -202,7 +210,7 @@ class Gui(unittest.TestCase):
 
 class MailDoc(unittest.TestCase):
     def setUp(self):
-        Fake.drafts, Fake.sent = set(), set()
+        Fake.drafts, Fake.sent, Fake.threads, Fake.sent_uids, Fake.move_fails = set(), set(), {}, set(), None
         Fake.mails, Fake.log, Fake.fail_login = {b"11": (raw(), b"23-Dec-2026 01:00:00 +0000", b"")}, [], set()
 
     def call(self, *argv, accounts=None):
@@ -210,6 +218,84 @@ class MailDoc(unittest.TestCase):
 
     def drafts(self):
         return [email.message_from_bytes(x[3], policy=email.policy.default) for x in Fake.log if x[0] == "append"]
+
+    def test_file_kem_cua_mail_nhan(self):
+        msg = email.message_from_bytes(raw(), policy=email.policy.SMTP)
+        msg.add_attachment(b"%PDF\r\n\x00", maintype="application", subtype="pdf", filename="Hợp đồng.pdf")
+        Fake.mails = {b"11": (msg.as_bytes(), b"23-Dec-2026 01:00:00 +0000", b"")}
+        self.assertEqual(self.call("moi")["mail"][0]["file_kem"], ["Hợp đồng.pdf"])
+        r = self.call("file", "a", "11", "1")
+        self.assertEqual((r["ten"], r["loai"], base64.b64decode(r["du_lieu"])), ("Hợp đồng.pdf", "application/pdf", b"%PDF\r\n\x00"))
+        self.assertIn("có 1 file", self.call("file", "a", "11", "2")["error"])
+
+    def test_ten_va_chu_ky(self):
+        acc = {"a": {**ACC["a"], "ten_gui": "Khang An, OVIO", "chu_ky": "Khang\nOVIO"}}
+        self.call("nhap-moi", "a", "lan@x.test", "Chào", "Thân bài", accounts=acc)
+        self.call("nhap-tra-loi", "a", "11", "Dạ được", accounts=acc)
+        new, reply = self.drafts()
+        self.assertEqual((new["From"].addresses[0].display_name, new["From"].addresses[0].addr_spec), ("Khang An, OVIO", "me@pandify.test"))
+        self.assertEqual(new.get_content().replace("\r", "").strip(), "Thân bài\n\nKhang\nOVIO")
+        self.assertRegex(reply.get_content().replace("\r", ""), r"^Dạ được\n\nKhang\nOVIO\n\nVào .* viết:\n> Chào anh")
+
+    def test_sua_nhap_giu_nguoi_nhan_file_trich_dan(self):
+        acc = {"a": {**ACC["a"], "chu_ky": "Khang"}}
+        m.run(["nhap-tra-loi", "a", "11", "Bản một"], acc, NOW, Fake, files=[("a.pdf", b"PDF")])
+        r = self.call("nhap-sua", "a", "77", "Bản hai", accounts=acc)
+        self.assertEqual((r["thay_cho"], r["file_kem"], r["toi"], r["co_trich"]), ("77", ["a.pdf"], "lan@x.test", True))
+        old, new = self.drafts()
+        self.assertEqual((new["In-Reply-To"], new["References"], new["Subject"]), (old["In-Reply-To"], old["References"], old["Subject"]))
+        text = new.get_body(("plain",)).get_content().replace("\r", "")
+        self.assertRegex(text, r"^Bản hai\n\nKhang\n\nVào .* viết:\n> Chào anh")
+        self.assertNotIn("Bản một", text)
+        self.assertEqual([x[0] for x in Fake.log if x[0] in ("append", "MOVE")], ["append", "append", "MOVE"])
+
+    def test_sua_nhap_loi_thi_giu_ban_cu(self):
+        self.assertIn("không còn trong Thư nháp", self.call("nhap-sua", "a", "11", "x")["error"])
+        Fake.mails[b"55"], Fake.drafts = (raw(body="<b>x</b>", kind="html"), b"23-Dec-2026 01:00:00 +0000", b"\\Draft"), {b"55"}
+        self.assertIn("soạn trong Gmail", self.call("nhap-sua", "a", "55", "x")["error"])
+        Fake.mails[b"55"] = (raw(), b"23-Dec-2026 01:00:00 +0000", b"\\Draft")
+        with mock.patch.object(Fake, "append", side_effect=OSError("x")):
+            self.assertIn("error", self.call("nhap-sua", "a", "55", "x"))
+        self.assertIn(b"55", Fake.drafts)
+
+    def test_don(self):
+        self.assertEqual(self.call("don", "a", "11,12", "luu-tru")["so_mail"], 1)
+        self.assertEqual(self.call("don", "a", "11", "them-nhan", "--nhan", 'Khách "A" & Bé')["nhan"], 'Khách "A" & Bé')
+        stores = [x[1] for x in Fake.log if x[0] == "STORE"]
+        self.assertEqual(stores, [("11", "-X-GM-LABELS", "(\\Inbox)"), ("11", "+X-GM-LABELS", '("Kh&AOE-ch \\"A\\" &- B&AOk-")')])
+        Fake.log.clear()
+        for bad in (["xoa"], ["them-nhan"], ["da-doc", "--nhan", "x"], *(["them-nhan", "--nhan", n] for n in ("\\Trash", "[Gmail]/Trash", "Spam", "inbox/a", "a\nb"))):
+            self.assertIn("error", self.call("don", "a", "11", *bad))
+        self.assertIn("error", self.call("don", "a", ",".join(str(i) for i in range(1, 60)), "da-doc"))
+        self.assertEqual(Fake.log, [])
+
+    def test_cho_minh_tra_loi(self):
+        day = b"%d-Dec-2026 01:00:00 +0000"
+        Fake.mails = {b"1": (raw("Hỏi giá"), day % 22, b""), b"2": (raw("Đã trả lời"), day % 20, b""),
+                      b"3": (raw(sender="me@pandify.test", to="lan@x.test"), day % 21, b""), b"4": (raw("Tin", extra="List-Unsubscribe: <x>"), day % 22, b""),
+                      b"5": (raw(sender="no-reply@x.test"), day % 22, b""), b"6": (raw("Có nháp"), day % 21, b""),
+                      b"7": (raw(sender="me@pandify.test"), day % 22, b"\\Draft"), b"8": (raw(sender="B <b@pandify.test>"), day % 22, b"")}
+        Fake.threads = {b"3": b"2", b"7": b"6"}
+        r = self.call("cho", "toi", "--hop", "a", accounts=ACC)
+        self.assertEqual({x["id"] for x in r["mail"]}, {"1", "6"})
+
+    def test_cho_dut_mang_giua_chung_thi_bao_loi(self):
+        for err in (OSError("x"), m.imaplib.IMAP4.abort("x")):
+            with mock.patch.object(m.Box, "answered_state", side_effect=err):
+                self.assertIn("error", self.call("cho", "toi"))
+        with mock.patch.object(m, "is_auto", side_effect=ValueError):
+            self.assertEqual(self.call("cho", "toi")["tong"], 0)
+        self.assertTrue(self.call("moi", accounts={**ACC, "c": {"email": "lan@x.test", "password": "x"}})["mail"][0]["cua_minh"])
+
+    def test_cho_ho_tra_loi(self):
+        day, me = b"%d-Dec-2026 01:00:00 +0000", {"sender": "me@pandify.test", "to": "lan@x.test"}
+        Fake.mails = {b"1": (raw("Báo giá tiệc", **me), day % 18, b""), b"2": (raw("Đề xuất", **me), day % 17, b""), b"3": (raw("Re"), day % 18, b""),
+                      b"4": (raw("Chào", "Cảm ơn chị", **me), day % 18, b""), b"5": (raw("Báo giá", sender="me@pandify.test", to="b@pandify.test"), day % 18, b""),
+                      b"6": (raw("Chào", "Cảm ơn\n\nVào 10:00 01/12/2026, Lan viết:\n> Giá sao anh?", **me), day % 18, b""),
+                      b"7": (raw("Hợp đồng", **me), day % 17, b""), b"8": (raw("Hợp đồng", "Nhắc lại", **me), day % 22, b"")}
+        Fake.threads, Fake.sent_uids = {b"3": b"2", b"8": b"7"}, {b"1", b"2", b"4", b"5", b"6", b"7"}
+        r = self.call("cho", "ho", "--hop", "a", "--ngay", "3", accounts=ACC)
+        self.assertEqual([(x["id"], x["toi"]) for x in r["mail"]], [("1", "lan@x.test")])
 
     def test_lenh_la_bi_tu_choi(self):
         for cmd in ("id; cat /etc/passwd", "gui a 1 x", "send", "", "moi --gi 5", "moi --gio 9999", "doc a 1) x"):
@@ -220,8 +306,8 @@ class MailDoc(unittest.TestCase):
     def test_khong_co_duong_gui_hay_xoa(self):
         with open(m.__file__, encoding="utf-8") as fh:
             src = fh.read()
-        self.assertIsNone(re.search(r"STORE|EXPUNGE|\.store\(|\.expunge\(|\.copy\(|send_message", src))
-        self.assertEqual((src.count('"MOVE"'), src.count(".sendmail(")), (1, 1))
+        self.assertIsNone(re.search(r"EXPUNGE|Deleted|\.expunge\(|\.copy\(|send_message", src))
+        self.assertEqual((src.count('"MOVE"'), src.count(".sendmail("), src.count('"STORE"')), (1, 1, 1))
 
     def test_moi(self):
         Fake.mails[b"9"] = (raw("Cũ"), b"20-Dec-2026 01:00:00 +0000", b"\\Seen")

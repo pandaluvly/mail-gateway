@@ -25,13 +25,16 @@ class Config(unittest.TestCase):
     def test_doc_bien(self):
         config = load(ENV)
         self.assertEqual(config.accounts["cong-ty"], {"email": "me@pandify.test", "password": "abcdefghijklmnop"})
+        named = load({**ENV, "SENDER_CONG_TY": "Khang An", "SIGNATURE_CONG_TY": "Khang\\nOVIO"}).accounts["cong-ty"]
+        self.assertEqual((named["ten_gui"], named["chu_ky"]), ("Khang An", "Khang\nOVIO"))
         self.assertEqual((config.key_for(READ).name, config.key_for("mg_sai"), config.key_for("")), ("read", None, None))
         self.assertEqual(list(config.accounts_for(config.key_for(ONE))), ["rieng"])
 
     def test_sai_thi_dung_va_khong_in_gia_tri(self):
         for change in ({"MAILBOX_X": "BIMAT"}, {"MAILBOX_X": "x@y.test:"}, {"API_KEY_X": "BIMAT|doc|*"},
                        {"API_KEY_X": f"{'a' * 64}|gui|*"}, {"API_KEY_X": f"{'a' * 64}|doc,xoa|*"},
-                       {"API_KEY_X": f"{'a' * 64}|doc|khong-co"}, {"API_KEY_X": f"{'a' * 64}|doc|"}):
+                       {"API_KEY_X": f"{'a' * 64}|doc|khong-co"}, {"API_KEY_X": f"{'a' * 64}|doc|"}, {"SENDER_LA": "BIMAT"},
+                       {"SENDER_RIENG": "BIMAT\r\nBcc: x@y.z"}, {"SIGNATURE_RIENG": "BIMAT" * 300}):
             with self.assertRaises(ConfigError) as caught:
                 load({**ENV, **change})
             self.assertNotIn("BIMAT", str(caught.exception))
@@ -123,6 +126,10 @@ class Api(unittest.TestCase):
     def test_quyen_theo_key(self):
         draft = {"hop": "cong-ty", "toi": "x@y.test", "tieu_de": "Chào", "noi_dung": "- Dạ"}
         self.assertEqual(self.call("nhap-moi", draft, key=READ)[0], 403)
+        self.assertEqual(self.call("nhap-sua", {"hop": "cong-ty", "id": "11", "noi_dung": "x"}, key=READ)[0], 403)
+        self.assertEqual(self.call("don", {"hop": "cong-ty", "ids": "11", "viec": "da-doc"}, key=SEND)[0], 403)
+        self.assertEqual(self.call("cho", {"chieu": "toi"}, key=READ)[0], 200)
+        self.assertEqual(self.call("file", {"hop": "cong-ty", "id": "11", "so": 1}, key=READ)[0], 502)
         self.assertEqual(self.call("nhap-moi", draft, key=ONE)[0], 400)
         self.assertEqual(self.call("doc", {"hop": "me@pandify.test", "id": "11"}, key=ONE)[0], 400)
         self.assertEqual(self.call("moi", key=ONE)[1]["da_xem_hop"], ["rieng"])

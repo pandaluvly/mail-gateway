@@ -1,7 +1,9 @@
 """Cấu hình từ biến môi trường. Lỗi chỉ nêu TÊN biến, không bao giờ in giá trị.
 
 MAILBOX_<TÊN>=<email>:<mật khẩu ứng dụng>          mỗi hộp một biến
-API_KEY_<TÊN>=<sha256 của key>|<quyền>|<hộp>       quyền: doc, thêm nhap (lưu nháp), gui (gửi nháp) · hộp: * hoặc a,b
+SENDER_<TÊN>=<tên người gửi>                       không bắt buộc
+SIGNATURE_<TÊN>=<chữ ký>                           không bắt buộc, "\\n" là xuống dòng
+API_KEY_<TÊN>=<sha256 của key>|<quyền>|<hộp>       quyền: doc, thêm nhap (lưu nháp), gui (gửi nháp), don (đánh dấu, lưu trữ, nhãn) · hộp: * hoặc a,b
 """
 from __future__ import annotations
 
@@ -13,7 +15,7 @@ from dataclasses import dataclass
 from typing import Mapping, Optional
 
 KEY_PREFIX = "mg_"
-RIGHTS = {"doc", "nhap", "gui"}
+RIGHTS = {"doc", "nhap", "gui", "don"}
 
 
 class ConfigError(Exception):
@@ -74,9 +76,17 @@ def load(env: Mapping[str, str]) -> Config:
             parts = [p.strip() for p in value.split("|")]
             rights = frozenset(p.strip() for p in parts[1].split(",")) if len(parts) == 3 else frozenset()
             if len(parts) != 3 or not re.fullmatch(r"[0-9a-f]{64}", parts[0]) or "doc" not in rights or rights - RIGHTS:
-                raise ConfigError(f"{var}: cần dạng <sha256>|doc,nhap,gui|*")
+                raise ConfigError(f"{var}: cần dạng <sha256>|doc,nhap,gui,don|*")
             boxes = None if parts[2] == "*" else frozenset(p.strip() for p in parts[2].split(","))
             keys.append(Key(_name(var, "API_KEY_"), parts[0], rights, boxes))
+    for prefix, field, limit in (("SENDER_", "ten_gui", 80), ("SIGNATURE_", "chu_ky", 1000)):
+        for var in sorted(v for v in env if v.startswith(prefix)):
+            text = env[var].strip().replace("\\n", "\n")
+            if _name(var, prefix) not in accounts:
+                raise ConfigError(f"{var}: không có hộp này")
+            if len(text) > limit or any(ord(ch) < 32 and (ch != "\n" or field == "ten_gui") for ch in text):
+                raise ConfigError(f"{var}: quá {limit} ký tự hoặc có ký tự điều khiển")
+            accounts[_name(var, prefix)][field] = text
     if not accounts:
         raise ConfigError("chưa có biến MAILBOX_<TÊN> nào")
     if not keys:

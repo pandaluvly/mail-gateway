@@ -23,6 +23,10 @@ mgw tim "<câu tìm Gmail>" [--hop H] [--limit N]
 mgw doc <hộp> <id>
 mgw nhap-tra-loi <hộp> <id> <nội dung | -> [--cc-het] [--kem file]…
 mgw nhap-moi <hộp> <tới> <tiêu đề> <nội dung | -> [--cc A] [--kem file]…
+mgw nhap-sua <hộp> <id nháp> <nội dung | -> [--tieu-de T] [--bo-file-cu] [--kem file]…
+mgw file <hộp> <id> <số thứ tự file> [--ra thư_mục]   tải file kèm (mặc định ~/Downloads)
+mgw cho toi|ho [--ngay 3] [--hop H]                toi: mail chờ mình trả lời · ho: mail mình gửi, họ chưa trả lời
+mgw don <hộp> <id,id,…> da-doc|chua-doc|luu-tru|hop-den|them-nhan|bo-nhan [--nhan N]
 mgw gui <hộp> <id nháp>                            gửi đúng nháp đó (id do lệnh nhap-* in ra)
 Nội dung là "-" thì đọc từ stdin. Thêm --json để lấy JSON. Chỉ gui mới gửi thật."""
 SECRET_FILE = re.compile(r"^\.|\.env(\.|$)|\.(pem|key|p12|pfx|kdbx|keychain(-db)?)$|^id_(rsa|ed25519|ecdsa)|^credentials|secret", re.IGNORECASE)
@@ -80,21 +84,42 @@ def take_files(argv: list) -> tuple:
     return rest, files
 
 
+def save_file(result: dict, folder: str) -> str:
+    """Ghi file kèm, không đè file có sẵn. Tên do người ngoài đặt: chỉ giữ phần tên."""
+    name = re.sub(r"[\x00-\x1f/\\\\:]+", "_", result["ten"]).lstrip(".") or "file"
+    stem, ext = os.path.splitext(name)
+    stem, ext = stem.encode()[:180].decode("utf-8", "ignore"), ext[:20]
+    name = stem + ext
+    for n in range(100):
+        path = os.path.join(folder, name if not n else f"{stem} ({n}){ext}")
+        try:
+            with open(path, "xb") as fh:
+                fh.write(base64.b64decode(result["du_lieu"]))
+            return path
+        except FileExistsError:
+            continue
+    raise core.GateError("thư mục có quá nhiều file trùng tên")
+
+
 def show(result: dict) -> None:
     mail = result.get("mail")
     if isinstance(mail, list):
-        print(f"{result['tra_ve']}/{result['tong']} mail · hộp: {', '.join(result['da_xem_hop'])}")
+        print(f"{result['tra_ve']}/{result['tong']} mail · hộp: {', '.join(result['da_xem_hop'])}" + (" · chưa xem hết, còn mail cũ hơn" if result.get("bi_cat") else ""))
         for row in mail:
             print(f"\n{row['luc']} {'●' if row['chua_doc'] else ' '} {row['tu']}\n  {row['tieu_de']}")
             if row.get("trich"):
                 print(f"  {row['trich']}")
+            if row.get("toi"):
+                print(f"  Gửi cho: {row['toi']}")
+            if row.get("file_kem"):
+                print("  File kèm: " + ", ".join(row["file_kem"]))
             print(f"  mgw doc {row['hop']} {row['id']}")
     elif isinstance(mail, dict):
         for name, label in (("luc", "Lúc"), ("tu", "Từ"), ("toi", "Tới"), ("cc", "Cc"), ("tieu_de", "Tiêu đề")):
             if mail.get(name):
                 print(f"{label}: {mail[name]}")
         if mail.get("file_kem"):
-            print("File kèm: " + ", ".join(mail["file_kem"]))
+            print("File kèm: " + ", ".join(f"{i}. {n}" for i, n in enumerate(mail["file_kem"], 1)))
         print("\n" + mail.get("noi_dung", "") + ("\n[đã cắt bớt, mail dài]" if mail.get("bi_cat") else ""))
     elif "hop" in result and isinstance(result["hop"], list):
         for row in result["hop"]:
@@ -112,19 +137,29 @@ def main(argv: list) -> int:
         print(HELP)
         return 0
     try:
-        files = []
+        files, folder = [], "~/Downloads"
+        if argv[0] == "file" and "--ra" in argv[:-1]:
+            at = argv.index("--ra")
+            folder = argv[at + 1]
+            del argv[at:at + 2]
         if argv[0].startswith("nhap"):
             argv, files = take_files(argv)
         if argv[0].startswith("nhap") and "-" in argv:
             argv[argv.index("-")] = sys.stdin.read()
-        args = {k: v for k, v in vars(core.build_parser().parse_args(argv)).items() if v not in (None, False)}
+        folder = os.path.expanduser(folder)
+        if argv[0] == "file" and not os.path.isdir(folder):
+            raise core.UsageError(f"không có thư mục {folder}")
+        args = {k: ",".join(v) if isinstance(v, list) else v for k, v in vars(core.build_parser().parse_args(argv)).items() if v not in (None, False)}
         if files:
             args["file_kem"] = files
         result = call(args.pop("cmd"), args)
+        if "du_lieu" in result:
+            result["luu_o"] = save_file(result, folder)
+            del result["du_lieu"]
     except core.UsageError as err:
         print(f"{err}\n\n{HELP}", file=sys.stderr)
         return 2
-    except core.GateError as err:
+    except (core.GateError, OSError) as err:
         result = {"error": str(err)}
     if as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
