@@ -44,7 +44,7 @@ def call(cmd: str, args: dict) -> dict:
         {"Authorization": "Bearer " + api_key(), "Content-Type": "application/json"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(request, timeout=180) as response:
+        with opener.open(request, timeout=240) as response:
             return json.load(response)
     except urllib.error.HTTPError as err:
         try:

@@ -34,7 +34,7 @@ MAX_FETCH_BYTES = 25 * 1024 * 1024
 SNIPPET_BYTES = 30000
 SNIPPET_CHARS = 200
 IMAP_TIMEOUT_S = 15
-SMTP_TIMEOUT_S = 45
+UPLOAD_TIMEOUT_S = 120  # tính cho CẢ lượt đẩy dữ liệu; 14 MB lên Gmail mất khoảng 45 giây (đo 28/12)
 MAX_FILES = 10
 MAX_FILES_BYTES = 15 * 1024 * 1024  # Gmail nhận tối đa 25 MB sau khi mã hoá base64
 MAX_RECIPIENTS = 20
@@ -406,10 +406,12 @@ class Box:
     def save_draft(self, msg: EmailMessage) -> Optional[str]:
         """Trả id nháp, hoặc None khi đã lưu mà không tra được id."""
         folder = self.folder(b"\\Drafts")
+        if getattr(self.conn, "sock", None):
+            self.conn.sock.settimeout(UPLOAD_TIMEOUT_S)
         try:
             data = self._ok(self.conn.append(folder, "(\\Draft)", imaplib.Time2Internaldate(time.time()),
                                              msg.as_bytes(policy=email.policy.SMTP)))
-        except OSError as err:
+        except (OSError, imaplib.IMAP4.abort) as err:
             raise GateError(f"đứt kết nối lúc lưu ({type(err).__name__}), chưa rõ nháp đã lưu chưa; kiểm Thư nháp trước khi lưu lại") from None
         try:
             uid = _APPENDUID_RE.search(b" ".join(x for x in data if isinstance(x, bytes)))
@@ -686,7 +688,7 @@ def outgoing(raw: bytes, message_id: str, now: dt.datetime) -> bytes:
 def _smtp_send(factory, account: dict, to: list[str], data: bytes) -> list[str]:
     """Trả các địa chỉ bị từ chối. GateError = chắc chắn chưa gửi; Unsure = có thể đã gửi."""
     try:
-        smtp = factory("smtp.gmail.com", 465, timeout=SMTP_TIMEOUT_S)
+        smtp = factory("smtp.gmail.com", 465, timeout=UPLOAD_TIMEOUT_S)
     except (OSError, smtplib.SMTPException) as err:
         raise GateError(f"không nối được máy chủ gửi của Gmail ({type(err).__name__}), chưa gửi") from None
     try:

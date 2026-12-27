@@ -186,6 +186,12 @@ class Gui(unittest.TestCase):
         parts = list(email.message_from_bytes(FakeSmtp.out[0][2], policy=email.policy.default).iter_attachments())
         self.assertEqual((parts[0].get_filename(), parts[0].get_content(), parts[0].get_content_type()), ("Báo giá.pdf", b"%PDF\n.\n" * 99, "application/pdf"))
 
+    def test_dut_luc_luu_nhap_la_chua_ro(self):
+        for err in (OSError("x"), m.imaplib.IMAP4.abort("x")):
+            with mock.patch.object(Fake, "append", side_effect=err):
+                r = m.run(["nhap-moi", "a", "lan@x.test", "x", "x"], {"a": ACC["a"]}, NOW, Fake)[1]
+            self.assertIn("chưa rõ nháp đã lưu chưa", r["error"])
+
     def test_file_kem_sai(self):
         ok = {"ten": "a.pdf", "du_lieu": "YQ=="}
         for bad in ("x", [ok] * 11, [{**ok, "ten": "../a"}], [{**ok, "ten": ".env"}], [{**ok, "du_lieu": "@@"}], [{**ok, "du_lieu": ""}],
