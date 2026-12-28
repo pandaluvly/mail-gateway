@@ -279,6 +279,15 @@ class MailDoc(unittest.TestCase):
         r = self.call("cho", "toi", "--hop", "a", accounts=ACC)
         self.assertEqual({x["id"] for x in r["mail"]}, {"1", "6"})
 
+    def test_cho_hop_nhieu_mail_tu_dong_khong_day_mail_that_ra_ngoai(self):
+        date = b"22-Dec-2026 01:00:00 +0000"
+        ads = {str(i).encode(): (raw(sender="no-reply@x.test"), date, b"") for i in range(2, 2 + m.MAX_THREADS * 2 + 20)}
+        Fake.mails = {b"1": (raw("Hỏi giá"), date, b""), **ads}
+        r = self.call("cho", "toi", "--hop", "a", accounts=ACC)
+        self.assertEqual(([x["id"] for x in r["mail"]], r.get("bi_cat")), (["1"], None))
+        Fake.mails = {str(i).encode(): (raw("Hỏi giá"), date, b"") for i in range(1, m.MAX_THREADS + 2)}
+        self.assertTrue(self.call("cho", "toi", "--hop", "a", accounts=ACC)["bi_cat"])
+
     def test_mail_may_gui(self):
         for sender, subject, auto in (("VCBDigibank@info.bank.test", "Biên lai", True), ("mbebanking@bank.test", "Thong bao giao dich thanh cong", True),
                                       ("support@san.test", "Daily Confirmation", True), ("support@vps.test", "Invoice #97706: Created", True),

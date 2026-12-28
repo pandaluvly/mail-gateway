@@ -41,6 +41,7 @@ MAX_FILES_BYTES = 15 * 1024 * 1024  # Gmail nhận tối đa 25 MB sau khi mã h
 MAX_RECIPIENTS = 20
 MAX_TIDY = 50
 MAX_THREADS = 40
+MAX_WAIT_SCAN = 200  # số mail `cho` đọc phần đầu để lọc, mỗi hộp
 UNREADABLE = "(không đọc được)"
 MASK = "[mã đã ẩn]"
 
@@ -776,17 +777,16 @@ def cmd_cho(accounts, args, now, factory) -> dict:
             box.open(box.folder(b"\\Sent"))
             uids = box.search(f"older_than:{args.ngay}d newer_than:{args.ngay + 14}d")
         latest = {}
-        for meta, raw in box.fetch(sorted(uids, key=int)[-MAX_THREADS * 2:], f"BODY.PEEK[]<0.{SNIPPET_BYTES}>"):
+        for meta, raw in box.fetch(sorted(uids, key=int)[-MAX_WAIT_SCAN:], f"BODY.PEEK[]<0.{SNIPPET_BYTES}>"):
             thread, flags = _THRID_RE.search(meta), _FLAGS_RE.search(meta)
             if thread and not (flags and b"\\Draft" in flags.group(1)) and (thread.group(1) not in latest or (_when(meta) or now) >= (_when(latest[thread.group(1)][0]) or now)):
                 latest[thread.group(1)] = (meta, raw)
         box.open(box.folder(b"\\All"))
         rows = []
-        cut[box.name] = len(uids) > MAX_THREADS * 2 or len(latest) > MAX_THREADS
-        for thread, (meta, raw) in list(latest.items())[-MAX_THREADS:]:
-            row = wanted(box, meta, raw)
-            if row is None:
-                continue
+        # Lọc mail tự động trước rồi mới giới hạn: hộp nhiều quảng cáo không được đẩy mail người thật ra ngoài.
+        real = [(thread, row) for thread, (meta, raw) in latest.items() if (row := wanted(box, meta, raw)) is not None]
+        cut[box.name] = len(uids) > MAX_WAIT_SCAN or len(real) > MAX_THREADS
+        for thread, row in real[-MAX_THREADS:]:
             last_id, last_sender = box.answered_state(thread.decode())  # lỗi mạng phải thoát ra: im lặng ở đây là báo "không có mail"
             if (last_sender in mine) == (args.chieu == "ho") and (args.chieu == "toi" or row["id"] == last_id):
                 rows.append(row)  # ho mà id khác: mình vừa viết tiếp trong luồng, chưa tới hạn
