@@ -14,6 +14,7 @@ from typing import Optional
 from mailgw import core
 
 SERVICE = "mail-gateway-file-mk"
+NOT_FOUND = 44  # mã của `security` khi không có mục đó
 _ADDRESS_RE = re.compile(r"[a-z0-9][a-z0-9._%+-]{0,63}@[a-z0-9][a-z0-9.-]{0,190}")
 
 
@@ -36,11 +37,18 @@ def _security(*argv: str, stdin: Optional[str] = None) -> subprocess.CompletedPr
         raise core.GateError("keychain không trả lời, mở khoá máy rồi chạy lại") from None
 
 
+def _refused(done: subprocess.CompletedProcess) -> None:
+    """Keychain khoá hay từ chối thì nói ra, đừng coi như chưa cất mật khẩu."""
+    if done.returncode not in (0, NOT_FOUND):
+        raise core.GateError(f"keychain không cho dùng mục {SERVICE} (mã {done.returncode}), mở khoá máy rồi chạy lại")
+
+
 def get(who: str) -> str:
     """Mật khẩu đã cất, hoặc rỗng."""
     if not address(who) or sys.platform != "darwin":
         return ""
     done = _security("find-generic-password", "-s", SERVICE, "-a", who, "-w")
+    _refused(done)
     return done.stdout.rstrip("\n") if done.returncode == 0 else ""
 
 
@@ -54,7 +62,9 @@ def put(who: str, secret: str) -> None:
 
 
 def remove(who: str) -> bool:
-    return _security("delete-generic-password", "-s", SERVICE, "-a", who).returncode == 0
+    done = _security("delete-generic-password", "-s", SERVICE, "-a", who)
+    _refused(done)
+    return done.returncode == 0
 
 
 def run(argv: list[str]) -> dict:

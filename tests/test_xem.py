@@ -504,6 +504,14 @@ class LenhMk(unittest.TestCase):
         self.assertEqual(self.run_mk("xoa", "sao-ke@bank.test")[0], 0)
         self.assertEqual(self.store, {})
 
+    def test_keychain_khoa_thi_noi_ra(self):
+        with mock.patch.object(file_mk, "_security", lambda *a, **k: mock.Mock(returncode=36, stdout="")):
+            code, text = self.run_mk("xoa", "a@b.test")
+            self.assertEqual(code, 1)
+            self.assertIn("mã 36", text)
+            with self.assertRaises(core.GateError):
+                file_mk.get("a@b.test")
+
     def test_dau_vao_sai(self):
         for argv, stdin in ((("them", "a@b.test"), "x\n"), (("them", "khong-phai-mail", "--stdin"), "x\n"), (("them", "a@b.test", "--stdin"), "\n"),
                             (("them", "a@b.test", "--stdin"), "mật\n"), (("them", "a@b.test", "matkhau"), ""), (("xoa", "a@b.test", "--stdin"), ""), ((), "")):
