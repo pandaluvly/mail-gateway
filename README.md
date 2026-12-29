@@ -69,4 +69,4 @@ mgw xem work 1852000000000000000        # read every attachment of that message
 
 `python3 -m unittest discover` (fake IMAP server, made-up files, no network). Tests for a file type are skipped when the tool that reads it is missing; CI has poppler but not LibreOffice, `textutil` or `sips`.
 
-`main` only accepts commits whose `verify` check is green, so changes go through a pull request. Coolify deploys `main`.
+`main` only accepts commits whose `verify` check is green, so changes go through a pull request. Coolify deploys `main` when `mailgw/**` or `Dockerfile` changes.
