@@ -36,7 +36,7 @@ Create the app password at <https://myaccount.google.com/apppasswords> (needs 2-
 | `nhap-moi` | `hop`, `toi`, `tieu_de`, `noi_dung`, `cc`, `file_kem` | save a new draft; returns its `id` |
 | `nhap-sua` | `hop`, `id`, `noi_dung`, `tieu_de`, `bo_file_cu`, `file_kem` | replace the text of a plain-text draft; recipients, files and the quoted mail stay. The old draft moves to Trash and the `id` changes |
 | `gui` | `hop`, `id` | send that draft |
-| `file` | `hop`, `id`, `so` | download attachment number `so` as base64, up to 15 MB |
+| `file` | `hop`, `id`, `so` | download attachment number `so` as base64, up to 15 MB. A nested message comes back as `.eml`, unless it holds a code or password |
 | `cho` | `chieu`, `ngay` (3), `hop` | `toi`: mail from people you have not answered; `ho`: mail you sent more than `ngay` days ago that got no answer |
 | `don` | `hop`, `ids` (comma separated, up to 50), `viec`, `nhan` | `da-doc`, `chua-doc`, `luu-tru`, `hop-den`, `them-nhan`, `bo-nhan` |
 
@@ -52,8 +52,19 @@ ln -s "$PWD/tools/mgw" ~/.local/bin/mgw
 export MG_URL=http://localhost:8791     # key: MG_API_KEY, or macOS keychain mail-gateway-api / mgw-cli
 mgw moi --gio 48
 mgw tim "from:lan has:attachment newer_than:30d"
+mgw xem work 1852000000000000000        # read every attachment of that message
 ```
+
+### Reading attachments
+
+`mgw xem <hop> <id> [<so>]` downloads attachments to a private temp folder and prints the path of the original, of the extracted text and of any images. It runs on the client, never on the server that holds the mailbox passwords.
+
+- Text: pdf, docx, pptx, doc, rtf, odt, ppt, odp, csv, txt, xml, html, eml. Spreadsheets become one `.csv` per sheet. Images are scaled down. PDF pages with little or no text are rendered as images (first 10). Files inside a zip or eml are read too.
+- Encrypted, damaged, empty or unsupported files are reported with the reason, and so is anything cut short.
+- Each file is opened in a child process with a time limit, a disk limit and no API key in its environment. On macOS it also runs under `sandbox-exec`: no network, no home folder, no keychain. Other systems do not get that layer.
+- Temp files are deleted after 60 minutes. `mgw xem --xoa` deletes them now.
+- docx, xlsx, pptx, zip, eml and text need only Python. PDF needs poppler (`brew install poppler`). Old Office formats and OpenDocument need LibreOffice or, on macOS, the built-in `textutil`; scaling images needs `sips` (macOS).
 
 ## Tests
 
-`python3 -m unittest discover` (fake IMAP server, no network).
+`python3 -m unittest discover` (fake IMAP server, made-up files, no network). Tests for a file type are skipped when the tool that reads it is missing; CI has poppler but not LibreOffice, `textutil` or `sips`.

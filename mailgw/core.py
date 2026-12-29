@@ -297,6 +297,23 @@ def readable(msg: EmailMessage) -> tuple[str, str, bool]:
     return (mask_codes(subject), mask_codes(text), True) if secret else (subject, text, False)
 
 
+def holds_secret(msg: EmailMessage) -> bool:
+    """Mail có mã, mật khẩu ở BẤT KỲ phần chữ nào: cả phần HTML mà `doc` không in, phần có tên file, mail lồng tầng sâu hơn.
+    Ghép hết lại rồi mới kiểm: nhãn có thể nằm ở tiêu đề còn dãy số nằm ở phần khác."""
+    pieces = []
+    for part in msg.walk():
+        pieces.append(tidy(header(part, "Subject")))
+        if part.get_content_maintype() == "text":
+            raw = part.get_payload(decode=True) or b""
+            try:
+                text = raw.decode(part.get_content_charset() or "utf-8", "replace")
+            except (LookupError, ValueError):
+                text = raw.decode("utf-8", "replace")
+            text = no_surrogates(text)
+            pieces.append(tidy(html_text(text)) if part.get_content_type() == "text/html" else tidy(text))
+    return is_secret("", "\n".join(pieces))
+
+
 def strip_urls(text: str) -> str:
     def host(match: re.Match) -> str:
         rest = re.sub(r"^https?://", "", match.group(0), flags=re.IGNORECASE)
@@ -763,8 +780,13 @@ def cmd_file(accounts, args, now, factory) -> dict:
             raise GateError(f"mail này có {len(parts)} file kèm")
         part = parts[args.so - 1]
         data = part.get_payload(decode=True)
+        if part.get_content_type() == "message/rfc822" and part.is_multipart():
+            nested = part.get_payload(0)
+            if holds_secret(nested):  # file trả nguyên văn, không được thành đường vòng qua chỗ ẩn mã
+                raise GateError("mail lồng này có mã hoặc mật khẩu nên không tải, đọc bằng lệnh doc")
+            data = nested.as_bytes()
         if not data:
-            raise GateError("file kèm này rỗng hoặc là mail lồng, anh mở Gmail xem")
+            raise GateError("file kèm này rỗng, anh mở Gmail xem")
         if len(data) > MAX_FILES_BYTES:
             raise GateError(f"file quá {MAX_FILES_BYTES // 1024 // 1024} MB, anh mở Gmail tải")
         return {"hop": box.name, "id": args.id, "so": args.so, "ten": attachments(msg)[args.so - 1], "loai": part.get_content_type(),
