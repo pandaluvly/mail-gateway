@@ -226,6 +226,12 @@ def local(tag) -> str:
     return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
 
 
+def declares(data: bytes) -> bool:
+    """Có DOCTYPE hay ENTITY: Office không bao giờ ghi, chỉ có trong file cố tình. Bỏ byte 0 để thấy cả XML mã UTF-16."""
+    flat = data.replace(b"\0", b"")
+    return b"<!DOCTYPE" in flat or b"<!ENTITY" in flat
+
+
 class Office:
     def __init__(self, box: zipfile.ZipFile):
         self.box = box
@@ -242,7 +248,7 @@ class Office:
 
     def xml(self, name: str) -> ET.Element:
         data = self.read(name)
-        if b"<!DOCTYPE" in data or b"<!ENTITY" in data:  # Office không bao giờ ghi; chỉ có trong file cố tình
+        if declares(data):
             raise Cannot("file Office có khai báo lạ, không mở")
         return ET.fromstring(data)
 
@@ -273,7 +279,7 @@ def emit(node: ET.Element, out: list[str]) -> None:
         tag = local(child.tag)
         if tag in SKIP:
             continue
-        if tag == "t":
+        if tag == "t" and not len(child):  # SmartArt cũng có thẻ t, nhưng là vỏ bọc đoạn văn bên trong
             out.append(child.text or "")
         elif tag == "tab":
             out.append("\t")
@@ -322,10 +328,12 @@ def media(office: Office, out: Out) -> None:
         out.note(f"còn {skipped} ảnh hoặc hình vẽ trong file CHƯA xuất")
     # Chữ trong SmartArt và hộp chữ của Excel nằm ở phần riêng.
     boxes = [words(office.xml(n)) for n in sorted(office.names) if re.fullmatch(r"(word|ppt|xl)/diagrams/data\d*\.xml|xl/drawings/drawing\d*\.xml", n)]
+    if any("/diagrams/data" in n for n in office.names) and not any(boxes):
+        out.note("có SmartArt trong file nhưng không rút được chữ")
     if any(boxes):
         out.text("\n\n".join(b for b in boxes if b), ".hop-chu.txt")
         out.note("chữ trong SmartArt, hộp chữ xuất ở file .hop-chu.txt")
-    for pattern, label in ((r"(word|ppt|xl)/charts/chart\d*\.xml", "biểu đồ"), (r"(word|ppt|xl)/embeddings/.+", "file nhúng")):
+    for pattern, label in ((r"(word|ppt|xl)/charts/chart(Ex)?\d*\.xml", "biểu đồ"), (r"(word|ppt|xl)/embeddings/.+", "file nhúng")):
         count = sum(bool(re.fullmatch(pattern, n)) for n in office.names)
         if count:
             out.note(f"có {count} {label} trong file CHƯA xuất")
@@ -459,9 +467,9 @@ class Guarded:
         if self.left < 0:
             raise Cannot("sheet bung ra quá lớn, không đọc hết")
         seen = self.tail + data
-        if b"<!DOCTYPE" in seen or b"<!ENTITY" in seen:
+        if declares(seen):
             raise Cannot("file Office có khai báo lạ, không mở")
-        self.tail = seen[-16:]
+        self.tail = seen[-32:]
         return data
 
 

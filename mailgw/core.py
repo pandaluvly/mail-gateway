@@ -298,9 +298,11 @@ def readable(msg: EmailMessage) -> tuple[str, str, bool]:
 
 
 def holds_secret(msg: EmailMessage) -> bool:
-    """Mail có mã, mật khẩu ở BẤT KỲ phần chữ nào: cả phần HTML mà `doc` không in, phần có tên file, mail lồng tầng sâu hơn."""
+    """Mail có mã, mật khẩu ở BẤT KỲ phần chữ nào: cả phần HTML mà `doc` không in, phần có tên file, mail lồng tầng sâu hơn.
+    Ghép hết lại rồi mới kiểm: nhãn có thể nằm ở tiêu đề còn dãy số nằm ở phần khác."""
+    pieces = []
     for part in msg.walk():
-        text = ""
+        pieces.append(tidy(header(part, "Subject")))
         if part.get_content_maintype() == "text":
             raw = part.get_payload(decode=True) or b""
             try:
@@ -308,10 +310,8 @@ def holds_secret(msg: EmailMessage) -> bool:
             except (LookupError, ValueError):
                 text = raw.decode("utf-8", "replace")
             text = no_surrogates(text)
-            text = tidy(html_text(text)) if part.get_content_type() == "text/html" else tidy(text)
-        if is_secret(tidy(header(part, "Subject")), text):
-            return True
-    return readable(msg)[2]
+            pieces.append(tidy(html_text(text)) if part.get_content_type() == "text/html" else tidy(text))
+    return is_secret("", "\n".join(pieces))
 
 
 def strip_urls(text: str) -> str:

@@ -243,6 +243,9 @@ class MailDoc(unittest.TestCase):
         two = email.message_from_bytes(raw("Chào", "Xem bằng trình duyệt"), policy=email.policy.SMTP)  # mã chỉ nằm ở phần HTML
         two.add_alternative("<p>Mã xác minh của bạn là <b>482913</b></p>", subtype="html")
         self.assertIn("lệnh doc", outer(two.as_bytes())["error"])
+        split = email.message_from_bytes(raw("Your Netflix code", "Xem bằng trình duyệt"), policy=email.policy.SMTP)  # nhãn ở tiêu đề, số ở HTML
+        split.add_alternative("<b>482913</b>", subtype="html")
+        self.assertIn("lệnh doc", outer(split.as_bytes())["error"])
 
     def test_ten_va_chu_ky(self):
         acc = {"a": {**ACC["a"], "ten_gui": "Khang An, OVIO", "chu_ky": "Khang\nOVIO"}}

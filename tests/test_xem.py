@@ -193,10 +193,15 @@ class Loai(Base):
 
     def test_office_bao_phan_chua_xuat(self):
         row = self.one("a.xlsx", xlsx({"S": ("", '<row r="1"><c r="A1"><v>1</v></c></row>')}, extra={
-            "xl/drawings/drawing1.xml": '<d xmlns:a="a"><a:p><a:r><a:t>ghi trong hộp</a:t></a:r></a:p></d>', "xl/charts/chart1.xml": "<c/>", "xl/embeddings/o.bin": "x"}))
+            "xl/drawings/drawing1.xml": '<d xmlns:a="a"><a:p><a:r><a:t>ghi trong hộp</a:t></a:r></a:p></d>', "xl/charts/chart1.xml": "<c/>", "xl/charts/chartEx1.xml": "<c/>", "xl/embeddings/o.bin": "x"}))
         self.assertIn("ghi trong hộp", self.read(row["chu"][1]))
-        self.assertIn("có 1 biểu đồ trong file CHƯA xuất", row["luu_y"])
+        self.assertIn("có 2 biểu đồ trong file CHƯA xuất", row["luu_y"])
         self.assertIn("có 1 file nhúng trong file CHƯA xuất", row["luu_y"])
+        art = '<d:dataModel xmlns:d="d" xmlns:a="a"><d:pt><d:t><a:bodyPr/><a:p><a:r><a:t>Bước một</a:t></a:r></a:p></d:t></d:pt></d:dataModel>'
+        row = self.one("a.docx", docx(para("x"), {"word/diagrams/data1.xml": art}))
+        self.assertIn("Bước một", self.read(row["chu"][1]))
+        row = self.one("a.docx", docx(para("x"), {"word/diagrams/data1.xml": "<d/>"}))
+        self.assertIn("SmartArt", " ".join(row["luu_y"]))
 
     def test_xlsx_dai_bao_da_cat(self):
         row = self.one("dai.xlsx", xlsx({"S": ("", '<row r="1"><c r="A1"><v>1</v></c></row><row r="900000"><c r="A900000"><v>2</v></c></row>')}))
@@ -353,6 +358,7 @@ class CaLoi(Base):
     def test_xml_mo_rong_thuc_the(self):
         evil = '<!DOCTYPE w [<!ENTITY a SYSTEM "file:///etc/passwd">]><w:document xmlns:w="w"><w:p><w:t>&a;</w:t></w:p></w:document>'
         self.assertIn("khai báo lạ", self.reason("e.docx", docx("", {"word/document.xml": evil})))
+        self.assertIn("khai báo lạ", self.reason("e.docx", docx("", {"word/document.xml": evil.encode("utf-16")})))
         sheet = '<!DOCTYPE w [<!ENTITY a "x">]><worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>'
         self.assertIn("khai báo lạ", self.one("e.xlsx", xlsx({"S": ("", "")}, extra={"xl/worksheets/s1.xml": sheet}))["loi"])
         long = '<row r="1">' + "<c/>" * 20_000 + "</row>"
