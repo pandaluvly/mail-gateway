@@ -16,7 +16,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 from mailgw import core  # noqa: E402
-from tools import xem  # noqa: E402
+from tools import file_mk, xem  # noqa: E402
 
 HELP = """mgw hop [--kiem]                                   các hộp đã nối (--kiem: đăng nhập thử từng hộp)
 mgw moi [--hop H] [--gio 24] [--chua-doc] [--tat-ca] [--limit N]
@@ -28,6 +28,7 @@ mgw nhap-sua <hộp> <id nháp> <nội dung | -> [--tieu-de T] [--bo-file-cu] [-
 mgw file <hộp> <id> <số thứ tự file> [--ra thư_mục]   tải file kèm (mặc định ~/Downloads)
 mgw xem <hộp> <id> [<số>]                          đọc file kèm: in đường dẫn bản chữ, ảnh (bỏ số: mọi file)
 mgw xem --xoa                                      xoá ngay file tạm của mgw xem (tự xoá sau 60 phút)
+mgw mk them|xoa <địa chỉ người gửi>                cất mật khẩu mở PDF của người gửi đó vào keychain (gõ trong Terminal)
 mgw cho toi|ho [--ngay 3] [--hop H]                toi: mail chờ mình trả lời · ho: mail mình gửi, họ chưa trả lời
 mgw don <hộp> <id,id,…> da-doc|chua-doc|luu-tru|hop-den|them-nhan|bo-nhan [--nhan N]
 mgw gui <hộp> <id nháp>                            gửi đúng nháp đó (id do lệnh nhap-* in ra)
@@ -148,6 +149,8 @@ def main(argv: list) -> int:
             print(f"chưa dọn được file tạm cũ ({type(err).__name__}): {xem.root()}", file=sys.stderr)
         if argv[0] == "xem":
             return finish(xem.run(argv[1:], call, lambda got, sub: save_file(got, sub, 0o600)), as_json)
+        if argv[0] == "mk":
+            return finish(file_mk.run(argv[1:]), as_json)
         files, folder = [], "~/Downloads"
         if argv[0] == "file" and "--ra" in argv[:-1]:
             at = argv.index("--ra")
