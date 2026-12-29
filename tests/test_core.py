@@ -240,6 +240,9 @@ class MailDoc(unittest.TestCase):
         r = outer(raw("Mã xác minh", "Mã xác minh của bạn là 482913"))  # nơi ẩn mã là lệnh doc, file không được thành đường vòng
         self.assertIn("lệnh doc", r["error"])
         self.assertNotIn("482913", json.dumps(r))
+        two = email.message_from_bytes(raw("Chào", "Xem bằng trình duyệt"), policy=email.policy.SMTP)  # mã chỉ nằm ở phần HTML
+        two.add_alternative("<p>Mã xác minh của bạn là <b>482913</b></p>", subtype="html")
+        self.assertIn("lệnh doc", outer(two.as_bytes())["error"])
 
     def test_ten_va_chu_ky(self):
         acc = {"a": {**ACC["a"], "ten_gui": "Khang An, OVIO", "chu_ky": "Khang\nOVIO"}}

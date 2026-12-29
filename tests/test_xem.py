@@ -63,8 +63,8 @@ def xlsx(sheets: dict, strings=(), extra=None) -> bytes:
         "_rels/.rels": rels(("officeDocument", "xl/workbook.xml", "")), "xl/_rels/workbook.xml.rels": rels(*links),
         "xl/workbook.xml": f'<workbook xmlns:r="{OFFICE}"><sheets>{listing}</sheets></workbook>',
         "xl/sharedStrings.xml": "<sst>" + "".join(f"<si><t>{s}</t></si>" for s in strings) + "</sst>",
-        "xl/styles.xml": '<styleSheet><numFmts><numFmt numFmtId="164" formatCode="dd/mm/yyyy hh:mm"/><numFmt numFmtId="165" formatCode="#,##0&quot;đ&quot;"/></numFmts>'
-                         '<cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="165"/></cellXfs></styleSheet>',
+        "xl/styles.xml": '<styleSheet><numFmts><numFmt numFmtId="164" formatCode="dd/mm/yyyy hh:mm"/><numFmt numFmtId="166" formatCode="[h]:mm"/><numFmt numFmtId="167" formatCode="hh:mm:ss.0"/><numFmt numFmtId="165" formatCode="#,##0&quot;đ&quot;"/></numFmts>'
+                         '<cellXfs><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="46"/><xf numFmtId="167"/></cellXfs></styleSheet>',
         **{f"xl/worksheets/s{n}.xml": f"<worksheet><sheetData>{rows}</sheetData></worksheet>" for n, (_, rows) in enumerate(sheets.values(), 1)}, **(extra or {})})
 
 
@@ -185,6 +185,18 @@ class Loai(Base):
         self.assertEqual(os.path.dirname(row["chu"][1]), os.path.dirname(row["goc"]))
         self.assertIn("bị ẩn", " ".join(row["luu_y"]))
         self.assertIn("sheet trống: Trống", row["luu_y"])
+
+    def test_xlsx_tong_gio(self):
+        rows = "".join(f'<c r="{c}1" s="{s}"><v>{v}</v></c>' for c, s, v in (("A", 4, 1.0625), ("B", 5, 2.5), ("C", 6, 0.5), ("D", 4, 0)))
+        row = self.one("cong.xlsx", xlsx({"S": ("", f'<row r="1">{rows}</row>')}))
+        self.assertEqual(self.read(row["chu"][0]).strip(), "25:30,60:00,12:00,0:00")
+
+    def test_office_bao_phan_chua_xuat(self):
+        row = self.one("a.xlsx", xlsx({"S": ("", '<row r="1"><c r="A1"><v>1</v></c></row>')}, extra={
+            "xl/drawings/drawing1.xml": '<d xmlns:a="a"><a:p><a:r><a:t>ghi trong hộp</a:t></a:r></a:p></d>', "xl/charts/chart1.xml": "<c/>", "xl/embeddings/o.bin": "x"}))
+        self.assertIn("ghi trong hộp", self.read(row["chu"][1]))
+        self.assertIn("có 1 biểu đồ trong file CHƯA xuất", row["luu_y"])
+        self.assertIn("có 1 file nhúng trong file CHƯA xuất", row["luu_y"])
 
     def test_xlsx_dai_bao_da_cat(self):
         row = self.one("dai.xlsx", xlsx({"S": ("", '<row r="1"><c r="A1"><v>1</v></c></row><row r="900000"><c r="A900000"><v>2</v></c></row>')}))
@@ -341,6 +353,10 @@ class CaLoi(Base):
     def test_xml_mo_rong_thuc_the(self):
         evil = '<!DOCTYPE w [<!ENTITY a SYSTEM "file:///etc/passwd">]><w:document xmlns:w="w"><w:p><w:t>&a;</w:t></w:p></w:document>'
         self.assertIn("khai báo lạ", self.reason("e.docx", docx("", {"word/document.xml": evil})))
+        sheet = '<!DOCTYPE w [<!ENTITY a "x">]><worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>'
+        self.assertIn("khai báo lạ", self.one("e.xlsx", xlsx({"S": ("", "")}, extra={"xl/worksheets/s1.xml": sheet}))["loi"])
+        long = '<row r="1">' + "<c/>" * 20_000 + "</row>"
+        self.assertIn("dài bất thường", self.one("d.xlsx", xlsx({"S": ("", long)}))["loi"])
 
     def test_ten_file_khong_thoat_ra_ngoai(self):
         result = self.view(("../../../xau.txt", b"mot"), ("z.zip", zipped({"../../../../xau2.txt": "hai", "/etc/xau3.txt": "ba", "..": "bon"})), ("\x1b[31m\u202egnp.txt", b"nam"))
@@ -395,6 +411,8 @@ class TienTrinhCon(Base):
     def test_day_dia_va_chet_giua_chung(self):
         rows = self.child("open(folder+'/to','wb').write(b'0'*3_000_000)\ntime.sleep(60)", max_disk=1_000_000)[2]
         self.assertIn("bung ra quá", rows[0]["loi"])
+        rows = self.child("x=b'1'*300_000_000\ntime.sleep(60)", max_memory=100_000)[2]
+        self.assertIn("bộ nhớ", rows[0]["loi"])
         self.assertIn("dừng giữa chừng", self.child("os._exit(9)")[2][0]["loi"])
 
     def test_env_khong_co_key_va_khong_tin_duong_dan(self):

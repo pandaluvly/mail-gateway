@@ -23,7 +23,7 @@ File có mật khẩu, hỏng, rỗng, loại chưa hỗ trợ (rar, 7z, msg, vi
 
 **Quyết định:**
 - docx, xlsx, pptx đọc bằng thư viện chuẩn của Python thay vì LibreOffice hay python-docx: không có gì để chạy macro hay tải link, không phải cài thêm, test chạy được trên CI.
-- Tiến trình con: env tối thiểu (không có key), tối đa 180 giây, 400 MB đĩa. Trên macOS thêm `sandbox-exec`: cấm mạng, chỉ ghi trong thư mục tạm, không đọc được thư mục nhà, không gọi được keychain. Máy khác không có lớp này.
+- Tiến trình con: env tối thiểu (không có key), tối đa 180 giây, 400 MB đĩa, 2 GB RAM. Trên macOS thêm `sandbox-exec`: cấm mạng, chỉ ghi trong thư mục tạm, không đọc được thư mục nhà, không gọi được keychain. Máy khác không có lớp này.
 - Nhận loại theo nội dung file, không tin đuôi.
 - File tạm ở `$TMPDIR/mgw-xem-<uid>` (0700, file 0600). Mỗi lần xem để lại một tiến trình `sh` nhỏ xoá thư mục sau 60 phút; mọi lệnh `mgw` cũng dọn thư mục quá hạn, phòng khi máy tắt giữa chừng.
 

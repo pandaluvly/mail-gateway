@@ -31,6 +31,8 @@ MAX_IMAGES = 10
 SCAN_CHARS = 100  # trang PDF ít chữ hơn mức này thì xuất thêm ảnh (trang scan hay có một dòng chữ đóng dấu của máy quét)
 MAX_SHEETS, MAX_ROWS, MAX_COLS = 30, 20_000, 500
 MAX_XML_BYTES = 50 * 1024 * 1024  # mỗi phần XML đọc vào bộ nhớ
+MAX_SHEET_BYTES = 200 * 1024 * 1024
+MAX_ROW_CELLS = 16_384  # Excel tối đa bấy nhiêu cột
 MAX_OFFICE_BYTES = 300 * 1024 * 1024
 MAX_ENTRIES = 5000
 MAX_INNER, MAX_INNER_BYTES, MAX_DEPTH = 40, 150 * 1024 * 1024, 2
@@ -318,6 +320,15 @@ def media(office: Office, out: Out) -> None:
         out.note(f"có {shown} ảnh nằm trong file, đã xuất")
     if skipped:
         out.note(f"còn {skipped} ảnh hoặc hình vẽ trong file CHƯA xuất")
+    # Chữ trong SmartArt và hộp chữ của Excel nằm ở phần riêng.
+    boxes = [words(office.xml(n)) for n in sorted(office.names) if re.fullmatch(r"(word|ppt|xl)/diagrams/data\d*\.xml|xl/drawings/drawing\d*\.xml", n)]
+    if any(boxes):
+        out.text("\n\n".join(b for b in boxes if b), ".hop-chu.txt")
+        out.note("chữ trong SmartArt, hộp chữ xuất ở file .hop-chu.txt")
+    for pattern, label in ((r"(word|ppt|xl)/charts/chart\d*\.xml", "biểu đồ"), (r"(word|ppt|xl)/embeddings/.+", "file nhúng")):
+        count = sum(bool(re.fullmatch(pattern, n)) for n in office.names)
+        if count:
+            out.note(f"có {count} {label} trong file CHƯA xuất")
 
 
 def docx(office: Office, out: Out) -> None:
@@ -354,28 +365,44 @@ def pptx(office: Office, out: Out) -> None:
     media(office, out)
 
 
-BUILTIN_DATES = {14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47}
+BUILTIN_DATES = {14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 47}
+BUILTIN_HOURS = 46  # [h]:mm:ss
 
 
-def date_styles(office: Office, path: str) -> set[int]:
-    """Số thứ tự kiểu ô là ngày hoặc giờ."""
+def date_styles(office: Office, path: str) -> dict[int, str]:
+    """Số thứ tự kiểu ô ⇒ "ngày" (ngày, giờ trong ngày) hoặc "giờ" (tổng giờ kiểu [h]:mm, có thể quá 24)."""
     if path not in office.names:
-        return set()
+        return {}
     root = office.xml(path)
     custom = {}
     for node in root.iter():
         if local(node.tag) == "numFmt":
-            code = re.sub(r'"[^"]*"|\\.|\[[^\]]*\]|[_*].', "", node.get("formatCode") or "")
-            custom[node.get("numFmtId")] = bool(re.search(r"[dmyhs]", code, re.IGNORECASE)) and not re.search(r"General|[0#]", code)
+            bare = re.sub(r'"[^"]*"|\\.|[_*].', "", node.get("formatCode") or "")
+            code = re.sub(r"\[[^\]]*\]", "", bare)
+            if re.search(r"\[(h+|m+|s+)\]", bare, re.IGNORECASE):
+                custom[node.get("numFmtId")] = "giờ"
+            elif re.search(r"[dmyhs]", code, re.IGNORECASE) and not re.search(r"General|[#]|(?<![sS.])0", code):
+                custom[node.get("numFmtId")] = "ngày"
+            else:
+                custom[node.get("numFmtId")] = ""
     formats = [x for node in root if local(node.tag) == "cellXfs" for x in node]
-    return {n for n, x in enumerate(formats)
-            if custom.get(x.get("numFmtId"), (x.get("numFmtId") or "").isdigit() and int(x.get("numFmtId")) in BUILTIN_DATES)}
+    out = {}
+    for n, x in enumerate(formats):
+        fmt = x.get("numFmtId") or ""
+        built_in = {**dict.fromkeys(BUILTIN_DATES, "ngày"), BUILTIN_HOURS: "giờ"}.get(int(fmt) if fmt.isdigit() else -1, "")
+        if custom.get(fmt, built_in):
+            out[n] = custom.get(fmt, built_in)
+    return out
 
 
-def number(value: str, is_date: bool, base: dt.datetime) -> str:
+def number(value: str, style: str, base: dt.datetime) -> str:
     try:
         num = float(value)
-        if not is_date:
+        if style == "giờ":
+            seconds = round(abs(num) * 86400)
+            text = f"{seconds // 3600}:{seconds // 60 % 60:02d}" + (f":{seconds % 60:02d}" if seconds % 60 else "")
+            return "-" + text if num < 0 else text
+        if not style:
             return f"{num:.15g}" if "." in value or "E" in value.upper() else value
         when = base + dt.timedelta(seconds=round(num * 86400))
     except (ValueError, OverflowError):
@@ -392,7 +419,7 @@ def column(ref: str) -> int:
     return n - 1
 
 
-def cell_text(cell: ET.Element, strings: list[str], dates: set[int], base: dt.datetime) -> str:
+def cell_text(cell: ET.Element, strings: list[str], dates: dict[int, str], base: dt.datetime) -> str:
     kind, value, formula = cell.get("t"), None, None
     for child in cell:
         tag = local(child.tag)
@@ -411,13 +438,31 @@ def cell_text(cell: ET.Element, strings: list[str], dates: set[int], base: dt.da
     if kind in ("str", "inlineStr", "e", "d"):
         return value
     style = cell.get("s") or ""
-    return number(value, style.isdigit() and int(style) in dates, base)
+    return number(value, dates.get(int(style), "") if style.isdigit() else "", base)
 
 
 def words_of_string(node: ET.Element) -> str:
     out: list[str] = []
     emit(node, out)
     return "".join(out)
+
+
+class Guarded:
+    """Luồng XML của một sheet: có trần dung lượng và cũng không nhận DOCTYPE, ENTITY như Office.xml."""
+
+    def __init__(self, raw):
+        self.raw, self.left, self.tail = raw, MAX_SHEET_BYTES, b""
+
+    def read(self, size: int = -1) -> bytes:
+        data = self.raw.read(size if 0 < size <= 65536 else 65536)
+        self.left -= len(data)
+        if self.left < 0:
+            raise Cannot("sheet bung ra quá lớn, không đọc hết")
+        seen = self.tail + data
+        if b"<!DOCTYPE" in seen or b"<!ENTITY" in seen:
+            raise Cannot("file Office có khai báo lạ, không mở")
+        self.tail = seen[-16:]
+        return data
 
 
 def xlsx(office: Office, out: Out) -> None:
@@ -444,9 +489,16 @@ def xlsx(office: Office, out: Out) -> None:
         cut = False
         with office.box.open(office.names[path]) as raw, open(target, "x", encoding="utf-8", newline="") as fh:
             writer = csv.writer(fh)
-            for _, node in ET.iterparse(raw, events=("end",)):
+            cells = 0
+            for event, node in ET.iterparse(Guarded(raw), events=("start", "end")):
+                if event == "start":
+                    cells += local(node.tag) == "c"
+                    if cells > MAX_ROW_CELLS:
+                        raise Cannot("sheet có dòng dài bất thường, không đọc")
+                    continue
                 if local(node.tag) != "row":
                     continue
+                cells = 0
                 values: list[str] = []
                 for cell in node:
                     at = column(cell.get("r") or "") if cell.get("r") else len(values)
@@ -550,6 +602,8 @@ def eml(source: str, out: Out, depth: int) -> None:
     out.text("\n".join([*heads, f"Tiêu đề: {subject}", *(["File kèm: " + ", ".join(names)] if names else []), "", text]))
     if masked:
         out.note("mail bảo mật, mã và mật khẩu đã ẩn")
+    elif core.holds_secret(msg):
+        out.note("mail có mã hoặc mật khẩu ở phần không in ra đây, đừng mở file gốc")
     if names and depth >= MAX_DEPTH:
         out.note("mail lồng quá sâu, file kèm bên trong chỉ liệt kê tên")
         return
@@ -644,6 +698,7 @@ def legacy(kind: str, source: str, out: Out) -> None:
                 with open(found[0], encoding="utf-8", errors="replace") as fh:
                     text = fh.read(MAX_CHARS + 1)
             out.text(text.removeprefix("\ufeff"))
+            out.note(f"file .{kind} chỉ xuất phần chữ; ảnh bên trong, nếu có, CHƯA xuất")
         elif kind in ("xls", "xlsb", "ods"):
             # Bộ lọc như `zg xem`: dấu phẩy, nháy kép, UTF-8; -1 ở cuối = mỗi sheet một file.
             found = soffice(source, "csv:Text - txt - csv (StarCalc):44,34,76,1,,0,false,true,false,false,false,-1", kind, folder)
