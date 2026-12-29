@@ -41,7 +41,7 @@ MAX_FILES_BYTES = 15 * 1024 * 1024  # Gmail nhận tối đa 25 MB sau khi mã h
 MAX_RECIPIENTS = 20
 MAX_TIDY = 50
 MAX_THREADS = 40
-MAX_WAIT_SCAN = 200  # số mail `cho` đọc phần đầu để lọc, mỗi hộp
+MAX_WAIT_SCAN = 300  # số mail `cho` đọc phần đầu để lọc, mỗi hộp
 UNREADABLE = "(không đọc được)"
 MASK = "[mã đã ẩn]"
 
@@ -78,10 +78,12 @@ _INTERNALDATE_RE = re.compile(rb'INTERNALDATE "([^"]+)"')
 _MSGID_RE = re.compile(rb"X-GM-MSGID (\d+)")
 _THRID_RE = re.compile(rb"X-GM-THRID (\d+)")
 _AUTO_SENDER_RE = re.compile(r"(no|not|do.?not|never)[._-]?reply|noreply|mailer-daemon|postmaster|bounce|notif|newsletter|news@|alerts?@|updates?[@-]|"
-                             r"automated|digest|calendar-|receipts?@|invoice\+|e?banking|digibank|@(info|news|mailer|smailer\d*)\.")
+                             r"automated|digest|calendar-|receipts?@|invoice\+|failed-payments|e?banking|digibank|@(info|news|mailer|smailer\d*)\.")
 # Ngân hàng, sàn, nhà cung cấp gửi máy mà không gắn header: nhận qua đầu tiêu đề (đã bỏ dấu), đo trên mail thật 28/12.
 # Không thêm "biên lai", "hoá đơn": khách thật gửi biên lai chuyển khoản cũng đặt tiêu đề như vậy.
-_AUTO_SUBJECT_RE = re.compile(r"(thong bao (giao dich|thong tin giao dich|tiep nhan|bien dong)|daily confirmation|invoice #\d+: )")
+_AUTO_SUBJECT_RE = re.compile(r"(thong bao (giao dich|thong tin giao dich|tiep nhan|bien dong)|daily confirmation|invoice #\d+: |\[qc\]|sao ke the )")
+# Dịch vụ gửi hàng loạt (Amazon SES, SendGrid…) đóng dấu các header này; người gõ mail trong Gmail, Outlook thì không có.
+_BULK_HEADERS = ("Feedback-ID", "X-SES-Outgoing", "X-SG-EID")
 _WAITING_RE = re.compile(r"\?|bao gia|de xuat|hop dong|phu luc|proposal|quot(e|ation)|contract|invoice|xac nhan giup|cho (em|anh|minh) (biet|xin)|phan hoi")
 _QUOTE_RE = re.compile(r"\n\nVào \d\d:\d\d \d\d/\d\d/\d{4}, [^\n]* viết:\n(?:>|$)")
 _UID_RE = re.compile(rb"\bUID (\d+)")
@@ -531,6 +533,11 @@ def is_auto(msg: EmailMessage) -> bool:
         return True
     if header(msg, "Auto-Submitted").casefold() not in ("", "no") or header(msg, "Precedence").casefold() in ("bulk", "list", "junk"):
         return True
+    if any(msg.get(n) for n in _BULK_HEADERS) and not msg.get("In-Reply-To"):
+        # Trả lời từ tổng đài, và form liên hệ trên web (Reply-To là khách, khác tên miền người gửi) cũng đi qua các dịch vụ này: giữ lại.
+        domain = lambda name: {a.casefold().rpartition("@")[2] for a in _addrs(msg, name)}
+        if domain("Reply-To") <= domain("From"):
+            return True
     return bool(_AUTO_SUBJECT_RE.match(fold(header(msg, "Subject")))) or any(_AUTO_SENDER_RE.search(a.casefold()) for a in _addrs(msg, "From"))
 
 

@@ -295,6 +295,12 @@ class MailDoc(unittest.TestCase):
                                       ("Lan <lan@gmail.test>", "Biên lai chuyển khoản tiền cọc", False), ("info@ncc.test", "Báo giá", False), ("billing@ncc.test", "Re: Invoice #12", False)):
             self.assertEqual(m.is_auto(m.parse(raw(subject, sender=sender))), auto, (sender, subject))
 
+    def test_mail_gui_hang_loat(self):
+        for extra, auto in (("Feedback-ID: 1.ap:AmazonSES\nX-SES-Outgoing: 1", True), ("X-SG-EID: x", True), ("X-SES-Outgoing: 1\nReply-To: hello@quy.test", True),
+                            ("X-SES-Outgoing: 1\nIn-Reply-To: <a@b.test>", False), ("X-SES-Outgoing: 1\nReply-To: khach@gmail.test", False), ("", False)):
+            self.assertEqual(m.is_auto(m.parse(raw("Thông báo lịch nghỉ", sender="Quỹ <hello@quy.test>", extra=extra))), auto, extra)
+        self.assertTrue(m.is_auto(m.parse(raw("[QC] Hoàn tiền", sender="cardinfo@bank.test"))))
+
     def test_cho_dut_mang_giua_chung_thi_bao_loi(self):
         for err in (OSError("x"), m.imaplib.IMAP4.abort("x")):
             with mock.patch.object(m.Box, "answered_state", side_effect=err):
