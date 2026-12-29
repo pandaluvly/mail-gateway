@@ -3,6 +3,7 @@ import base64
 import contextlib
 import email.message
 import email.policy
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -21,7 +22,7 @@ import zlib
 from unittest import mock
 
 from mailgw import core
-from tools import xem
+from tools import file_mk, xem
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _loader = importlib.machinery.SourceFileLoader("mgw", os.path.join(ROOT, "tools", "mgw"))
@@ -105,6 +106,40 @@ def pdf(pages: list, encrypt=False) -> bytes:
     return out + f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n{table}trailer<</Size {len(objects) + 1}/Root 1 0 R{extra}>>\nstartxref\n{len(out)}\n%%EOF".encode()
 
 
+def rc4(key: bytes, data: bytes) -> bytes:
+    box, j, out = list(range(256)), 0, bytearray()
+    for i in range(256):
+        j = (j + box[i] + key[i % len(key)]) % 256
+        box[i], box[j] = box[j], box[i]
+    i = j = 0
+    for byte in data:
+        i = (i + 1) % 256
+        j = (j + box[i]) % 256
+        box[i], box[j] = box[j], box[i]
+        out.append(byte ^ box[(box[i] + box[j]) % 256])
+    return bytes(out)
+
+
+def locked_pdf(text: str, password: str) -> bytes:
+    """PDF một trang khoá thật (RC4 40 bit, chuẩn PDF 1.4 kiểu R2), không cần thư viện ngoài. text rỗng = trang scan."""
+    pad = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
+    user, ident = (password.encode() + pad)[:32], b"\x33" * 16
+    owner = rc4(hashlib.md5(user).digest()[:5], user)
+    key = hashlib.md5(user + owner + struct.pack("<i", -4) + ident).digest()[:5]
+    stream = rc4(hashlib.md5(key + b"\x05\0\0\0\0").digest()[:10], (f"BT /F1 8 Tf 20 100 Td ({text}) Tj ET" if text else "20 20 200 100 re f").encode())
+    objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Count 1/Kids[4 0 R]>>", b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+               b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 200]/Contents 5 0 R/Resources<</Font<</F1 3 0 R>>>>>>",
+               b"<</Length %d>>stream\n%s\nendstream" % (len(stream), stream),
+               b"<</Filter/Standard/V 1/R 2/P -4/O<%s>/U<%s>>>" % (owner.hex().encode(), rc4(key, pad).hex().encode())]
+    out, at = b"%PDF-1.4\n", []
+    for n, body in enumerate(objects, 1):
+        at.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (n, body)
+    table = "".join(f"{pos:010d} 00000 n \n" for pos in at).encode()
+    return out + b"xref\n0 7\n0000000000 65535 f \n" + table + b"trailer<</Size 7/Root 1 0 R/Encrypt 6 0 R/ID[<%s><%s>]>>\nstartxref\n%d\n%%%%EOF" % (
+        ident.hex().encode(), ident.hex().encode(), len(out))
+
+
 def eml(subject="Hợp đồng", body="Nội dung mail lồng", files=()) -> bytes:
     msg = email.message.EmailMessage(policy=email.policy.SMTP)
     msg["From"], msg["To"], msg["Subject"] = "Lan <lan@x.test>", "me@pandify.test", subject
@@ -122,6 +157,11 @@ class Base(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.reapers = []
+        self.sender = "Ngân hàng <Sao-Ke@bank.test>"
+        self.secrets = {}
+        keychain = mock.patch.object(file_mk, "get", lambda who: self.secrets.get(who, ""))  # không đụng keychain thật
+        keychain.start()
+        self.addCleanup(keychain.stop)
         real = xem.delete_later
         later = mock.patch.object(xem, "delete_later", lambda *a, **k: self.reapers.append(real(*a, **k)))
         later.start()
@@ -135,7 +175,7 @@ class Base(unittest.TestCase):
         def call(cmd, args):
             self.calls.append((cmd, args))
             if cmd == "doc":
-                return {"mail": {"file_kem": [name for name, _ in files]}}
+                return {"mail": {"file_kem": [name for name, _ in files], "tu": self.sender}}
             name, data = files[args["so"] - 1]
             if isinstance(data, str):
                 return {"error": data}
@@ -391,6 +431,93 @@ class CaLoi(Base):
             result = xem.run(["a", "5", "1"], lambda cmd, args: replies.pop(0), lambda got, sub: mgw.save_file(got, sub, 0o600))
         self.assertIn(mock.call(3), sleep.mock_calls)
         self.assertNotIn("error", result)
+
+
+class CoMatKhau(Base):
+    @need("pdfinfo", "pdftotext", "pdftoppm")
+    def test_mo_bang_mat_khau_da_cat(self):
+        self.secrets = {"sao-ke@bank.test": "Mk 'la\"$1"}
+        row = self.one("sk.pdf", locked_pdf(LONG, "Mk 'la\"$1"))
+        self.assertNotIn("loi", row)
+        self.assertIn("Bao gia tiec cuoi nam", self.read(row["chu"][0]))
+        scan = self.one("sk.pdf", locked_pdf("", "Mk 'la\"$1"), so=1)
+        self.assertEqual(len(scan["anh"]), 1)
+
+    @need("pdfinfo")
+    def test_chua_cat_thi_chi_cach_khong_lo_mat_khau(self):
+        loi = self.reason("sk.pdf", locked_pdf(LONG, "BIMAT99"))
+        self.assertIn("mgw mk them sao-ke@bank.test", loi)
+        self.assertIn("Terminal", loi)
+        self.secrets = {"sao-ke@bank.test": "SAI-BIMAT"}
+        result = self.view(("sk.pdf", locked_pdf(LONG, "BIMAT99")))
+        self.assertIn("mật khẩu đã cất không mở được", result["error"])
+        self.assertNotIn("BIMAT", json.dumps(result))
+
+    @need("pdfinfo")
+    def test_nguoi_gui_la_khong_chen_duoc_lenh(self):
+        for bad in ("x <a@b.test;rm -rf ~>", "`id`@b.test", "-U@b.test", "", "a@b.test\nxoa"):
+            self.sender = bad
+            self.assertNotIn("mgw mk", self.reason("sk.pdf", locked_pdf(LONG, "x")), bad)
+
+    @need("pdfinfo", "pdftotext")
+    def test_mat_khau_khong_dua_cho_file_ben_trong(self):
+        self.secrets = {"sao-ke@bank.test": "mk1"}
+        files = self.view(("a.zip", zipped({"sk.pdf": locked_pdf(LONG, "mk1")})))["file"]
+        self.assertFalse(any("Bao gia" in self.read(p) for r in files for p in r["chu"]))   # chỉ có danh sách tên file trong zip
+        self.assertTrue(any("PDF có mật khẩu" in str(r.get("loi")) for r in files))
+
+    def test_file_thuong_khong_hoi_keychain(self):
+        with mock.patch.object(file_mk, "get", side_effect=AssertionError):
+            self.one("a.txt", b"chao", so=1)
+        self.assertEqual([c for c, _ in self.calls], ["file"])
+
+
+class LenhMk(unittest.TestCase):
+    def setUp(self):
+        self.store, self.seen = {}, []
+
+        def security(*argv, stdin=None):
+            self.seen.append((argv, stdin))
+            who = argv[argv.index("-a") + 1] if "-a" in argv else ""
+            if argv[0] == "-i":
+                words = stdin.split()
+                self.store[words[words.index("-a") + 1]] = bytes.fromhex(words[words.index("-X") + 1]).decode()
+            elif argv[0].startswith("delete"):
+                return mock.Mock(returncode=0 if self.store.pop(who, None) else 44, stdout="")
+            return mock.Mock(returncode=0 if who in self.store or argv[0] == "-i" else 44, stdout=self.store.get(who, "") + "\n")
+        for patch in (mock.patch.object(file_mk, "_security", security), mock.patch.object(file_mk.sys, "platform", "darwin")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_mk(self, *argv, stdin=""):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(sys, "stdin", io.StringIO(stdin)), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = mgw.main(["mk", *argv])
+        return code, out.getvalue() + err.getvalue()
+
+    def test_cat_doc_xoa(self):
+        code, text = self.run_mk("them", "Sao-Ke@Bank.test", "--stdin", stdin="a b'\"$x\n")
+        self.assertEqual((code, self.store), (0, {"sao-ke@bank.test": "a b'\"$x"}))
+        self.assertNotIn("$x", text)
+        self.assertFalse(any("$x" in str(seen) for seen in self.seen))
+        self.assertEqual(file_mk.get("sao-ke@bank.test"), "a b'\"$x")
+        self.assertEqual(self.run_mk("xoa", "sao-ke@bank.test")[0], 0)
+        self.assertEqual(self.store, {})
+
+    def test_keychain_khoa_thi_noi_ra(self):
+        with mock.patch.object(file_mk, "_security", lambda *a, **k: mock.Mock(returncode=36, stdout="")):
+            code, text = self.run_mk("xoa", "a@b.test")
+            self.assertEqual(code, 1)
+            self.assertIn("mã 36", text)
+            with self.assertRaises(core.GateError):
+                file_mk.get("a@b.test")
+
+    def test_dau_vao_sai(self):
+        for argv, stdin in ((("them", "a@b.test"), "x\n"), (("them", "khong-phai-mail", "--stdin"), "x\n"), (("them", "a@b.test", "--stdin"), "\n"),
+                            (("them", "a@b.test", "--stdin"), "mật\n"), (("them", "a@b.test", "matkhau"), ""), (("xoa", "a@b.test", "--stdin"), ""), ((), "")):
+            code, text = self.run_mk(*argv, stdin=stdin)
+            self.assertEqual(code, 2, argv)
+        self.assertEqual(self.store, {})
 
 
 class TienTrinhCon(Base):

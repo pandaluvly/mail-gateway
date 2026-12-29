@@ -60,7 +60,8 @@ mgw xem work 1852000000000000000        # read every attachment of that message
 `mgw xem <hop> <id> [<so>]` downloads attachments to a private temp folder and prints the path of the original, of the extracted text and of any images. It runs on the client, never on the server that holds the mailbox passwords.
 
 - Text: pdf, docx, pptx, doc, rtf, odt, ppt, odp, csv, txt, xml, html, eml. Spreadsheets become one `.csv` per sheet. Images are scaled down. PDF pages with little or no text are rendered as images (first 10). Files inside a zip or eml are read too.
-- Encrypted, damaged, empty or unsupported files are reported with the reason, and so is anything cut short.
+- Password-protected PDFs (bank statements): run `mgw mk them <sender address>` once in a terminal. The password goes into the macOS keychain, and later PDFs from that sender open by themselves. `mgw mk xoa <sender address>` removes it.
+- Other encrypted files, and damaged, empty or unsupported files are reported with the reason, and so is anything cut short.
 - Each file is opened in a child process with a time limit, a disk limit and no API key in its environment. On macOS it also runs under `sandbox-exec`: no network, no home folder, no keychain. Other systems do not get that layer.
 - Temp files are deleted after 60 minutes. `mgw xem --xoa` deletes them now.
 - docx, xlsx, pptx, zip, eml and text need only Python. PDF needs poppler (`brew install poppler`). Old Office formats and OpenDocument need LibreOffice or, on macOS, the built-in `textutil`; scaling images needs `sips` (macOS).

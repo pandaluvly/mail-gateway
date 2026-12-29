@@ -18,6 +18,8 @@ import time
 from typing import Callable
 
 from mailgw import core
+from tools import file_mk
+from tools.rut_chu import LOCKED_PDF
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 CHILD = os.path.join(HERE, "rut_chu.py")
@@ -151,7 +153,8 @@ def _rows(raw: bytes, folder: str) -> list[dict]:
     return rows
 
 
-def extract(path: str, name: str, mime: str, folder: str, *, timeout: float = TIMEOUT_S, max_disk: int = MAX_DISK_BYTES, max_memory: int = MAX_MEMORY_KB, child: str = CHILD) -> list[dict]:
+def extract(path: str, name: str, mime: str, folder: str, *, timeout: float = TIMEOUT_S, max_disk: int = MAX_DISK_BYTES, max_memory: int = MAX_MEMORY_KB, child: str = CHILD,
+            secret: str = "") -> list[dict]:
     """Đọc một file trong tiến trình con. Luôn trả ít nhất một dòng có chữ, ảnh hoặc lý do không đọc được."""
     temp = os.path.join(folder, ".tmp")
     os.mkdir(temp, 0o700)
@@ -159,8 +162,13 @@ def extract(path: str, name: str, mime: str, folder: str, *, timeout: float = TI
     env = {"PATH": PATH, "HOME": temp, "TMPDIR": temp, "LANG": "en_US.UTF-8"}
     stopped = ""
     with open(reply, "xb") as out:
-        proc = subprocess.Popen(command(folder, [child, path, name, mime, folder]), stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL,
+        proc = subprocess.Popen(command(folder, [child, path, name, mime, folder]), stdin=subprocess.PIPE, stdout=out, stderr=subprocess.DEVNULL,
                                 env=env, cwd=folder, start_new_session=True)
+        try:
+            proc.stdin.write((secret + "\n").encode())
+            proc.stdin.close()
+        except OSError:  # con chết ngay từ đầu: vòng dưới báo
+            pass
         deadline = time.monotonic() + timeout
         try:
             while proc.poll() is None:
@@ -199,6 +207,17 @@ def parse(argv: list[str]) -> dict:
     return {"hop": args.hop, "id": args.id, "so": args.so if len(argv) == 3 else None}
 
 
+def unlock(path: str, name: str, mime: str, folder: str, rows: list[dict], who: str) -> list[dict]:
+    """PDF có mật khẩu: thử mật khẩu đã cất cho người gửi. Chưa cất thì chỉ cách cất, không hỏi mật khẩu ở đây."""
+    secret = file_mk.get(who) if who else ""
+    if secret:
+        return extract(path, name, mime, folder, secret=secret)
+    own = next(r for r in rows if r["goc"] == path)
+    if who:
+        own["loi"] += f". Cất mật khẩu một lần trong Terminal (đừng gõ vào chat): mgw mk them {who}"
+    return rows
+
+
 def run(argv: list[str], call: Callable[[str, dict], dict], save: Callable[[dict, str], str]) -> dict:
     args = parse(argv)
     if args.get("xoa"):
@@ -214,7 +233,12 @@ def run(argv: list[str], call: Callable[[str, dict], dict], save: Callable[[dict
             raise core.GateError("mail này không có file kèm")
     folder = new_folder()
     delete_later(folder)
-    files, errors = [], []
+    files, errors, senders = [], [], []
+
+    def sender_of() -> str:
+        if not senders:
+            senders.append(file_mk.sender(str((call("doc", where).get("mail") or {}).get("tu") or "")))
+        return senders[0]
     for number in numbers:
         try:
             for wait in (3, 6, 12, 0):  # gateway chỉ cho một lượt tải file mỗi lúc, Tre có thể đang dùng
@@ -228,7 +252,10 @@ def run(argv: list[str], call: Callable[[str, dict], dict], save: Callable[[dict
             os.mkdir(sub, 0o700)
             path = save(got, sub)
             name = "".join(ch if ch.isprintable() else "_" for ch in got["ten"])
-            rows = extract(path, name, str(got.get("loai") or ""), sub)
+            mime = str(got.get("loai") or "")
+            rows = extract(path, name, mime, sub)
+            if any(r["goc"] == path and r.get("loi") == LOCKED_PDF for r in rows):
+                rows = unlock(path, name, mime, sub, rows, sender_of())
         except core.GateError as err:
             errors.append(f"file {number}: {err}")
             continue

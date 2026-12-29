@@ -42,6 +42,7 @@ MIN_MEDIA_BYTES = 5000  # ảnh nhỏ hơn trong Word, PowerPoint thường là 
 
 VIEWABLE = {"jpg", "png", "gif", "webp"}
 IMAGE_EXTS = VIEWABLE | {"jpeg", "tif", "tiff", "bmp", "heic", "heif", "avif"}
+LOCKED_PDF = "PDF có mật khẩu"
 UNSUPPORTED = {"rar": "file nén .rar", "7z": "file nén .7z", "gz": "file nén .gz", "msg": "mail Outlook .msg", "video": "video hoặc âm thanh"}
 
 
@@ -69,6 +70,7 @@ class Out:
 
     def __init__(self, folder: str, name: str, source: str, state: dict):
         self.folder, self.source, self.state = folder, source, state
+        self.secret = ""
         self.base = safe_name(name.rsplit(" > ", 1)[-1])
         self.row = {"ten": name, "loai": "", "goc": source, "chu": [], "anh": [], "luu_y": []}
 
@@ -181,15 +183,16 @@ def pages_label(pages: list[int]) -> str:
 def pdf(source: str, out: Out) -> None:
     folder = out.folder
     try:
-        code, info, err = tool("pdfinfo", source, folder=folder)
+        unlock = ("-upw", out.secret) if out.secret else ()
+        code, info, err = tool("pdfinfo", *unlock, source, folder=folder)
         if "Incorrect password" in err:
-            raise Cannot("PDF có mật khẩu")
+            raise Cannot("mật khẩu đã cất không mở được PDF này" if out.secret else LOCKED_PDF)
         found = re.search(r"^Pages:\s+(\d+)", info, re.MULTILINE)
         if code or not found or not int(found.group(1)):
             raise Cannot("PDF hỏng, không mở được")
         total = int(found.group(1))
         raw = os.path.join(folder, ".pdf.txt")
-        code, _, _ = tool("pdftotext", "-layout", "-enc", "UTF-8", "-l", str(MAX_PAGES), source, raw, folder=folder)
+        code, _, _ = tool("pdftotext", *unlock, "-layout", "-enc", "UTF-8", "-l", str(MAX_PAGES), source, raw, folder=folder)
         texts: list[str] = []
         if os.path.exists(raw):
             with open(raw, encoding="utf-8", errors="replace") as fh:
@@ -207,7 +210,7 @@ def pdf(source: str, out: Out) -> None:
         done = []
         for page in thin[:MAX_IMAGES]:
             path = out.path(f".trang-{page}")
-            tool("pdftoppm", "-f", str(page), "-l", str(page), "-scale-to", "1800", "-jpeg", "-singlefile", source, path, folder=folder)
+            tool("pdftoppm", *unlock, "-f", str(page), "-l", str(page), "-scale-to", "1800", "-jpeg", "-singlefile", source, path, folder=folder)
             if os.path.exists(path + ".jpg"):
                 out.row["anh"].append(path + ".jpg")
                 done.append(page)
@@ -758,6 +761,7 @@ def zipped(source: str, out: Out, depth: int) -> str:
 
 def process(path: str, name: str, mime: str, folder: str, state: dict, depth: int = 0) -> None:
     out = Out(folder, name, path, state)
+    out.secret = state.get("mat_khau", "") if not depth else ""  # chỉ cho chính file kèm, không cho file bên trong nó
     row = out.row
     try:
         if not os.path.getsize(path):
@@ -802,7 +806,8 @@ def main() -> int:
         resource.setrlimit(limit, (value, value))
     sys.stdout.reconfigure(encoding="utf-8")
     path, name, mime, folder = sys.argv[1:5]
-    process(path, name, mime, folder, {"files": 0, "bytes": 0})
+    secret = sys.stdin.readline().rstrip("\n")  # mgw đưa qua ống, không qua tham số hay env
+    process(path, name, mime, folder, {"files": 0, "bytes": 0, "mat_khau": secret})
     return 0
 
 
