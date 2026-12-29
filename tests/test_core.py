@@ -228,6 +228,19 @@ class MailDoc(unittest.TestCase):
         self.assertEqual((r["ten"], r["loai"], base64.b64decode(r["du_lieu"])), ("Hợp đồng.pdf", "application/pdf", b"%PDF\r\n\x00"))
         self.assertIn("có 1 file", self.call("file", "a", "11", "2")["error"])
 
+    def test_file_la_mail_long(self):
+        def outer(inner):
+            msg = email.message_from_bytes(raw(), policy=email.policy.SMTP)
+            msg.add_attachment(email.message_from_bytes(inner, policy=email.policy.SMTP), filename="thu.eml")
+            Fake.mails = {b"11": (msg.as_bytes(), b"23-Dec-2026 01:00:00 +0000", b"")}
+            return self.call("file", "a", "11", "1")
+        r = outer(raw("Hợp đồng", "Nội dung lồng"))
+        self.assertEqual((r["ten"], r["loai"]), ("thu.eml", "message/rfc822"))
+        self.assertIn("Nội dung lồng", m.parse(base64.b64decode(r["du_lieu"])).get_content())
+        r = outer(raw("Mã xác minh", "Mã xác minh của bạn là 482913"))  # nơi ẩn mã là lệnh doc, file không được thành đường vòng
+        self.assertIn("lệnh doc", r["error"])
+        self.assertNotIn("482913", json.dumps(r))
+
     def test_ten_va_chu_ky(self):
         acc = {"a": {**ACC["a"], "ten_gui": "Khang An, OVIO", "chu_ky": "Khang\nOVIO"}}
         self.call("nhap-moi", "a", "lan@x.test", "Chào", "Thân bài", accounts=acc)

@@ -763,8 +763,13 @@ def cmd_file(accounts, args, now, factory) -> dict:
             raise GateError(f"mail này có {len(parts)} file kèm")
         part = parts[args.so - 1]
         data = part.get_payload(decode=True)
+        if part.get_content_type() == "message/rfc822" and part.is_multipart():
+            nested = part.get_payload(0)
+            if readable(nested)[2]:  # file trả nguyên văn, không được thành đường vòng qua chỗ ẩn mã
+                raise GateError("mail lồng này có mã hoặc mật khẩu nên không tải, đọc bằng lệnh doc")
+            data = nested.as_bytes()
         if not data:
-            raise GateError("file kèm này rỗng hoặc là mail lồng, anh mở Gmail xem")
+            raise GateError("file kèm này rỗng, anh mở Gmail xem")
         if len(data) > MAX_FILES_BYTES:
             raise GateError(f"file quá {MAX_FILES_BYTES // 1024 // 1024} MB, anh mở Gmail tải")
         return {"hop": box.name, "id": args.id, "so": args.so, "ten": attachments(msg)[args.so - 1], "loai": part.get_content_type(),
