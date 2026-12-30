@@ -31,7 +31,7 @@ Create the app password at <https://myaccount.google.com/apppasswords> (needs 2-
 | `hop` | `kiem` | list mailboxes; `kiem: true` also tries to sign in to each |
 | `moi` | `hop`, `gio` (24), `chua_doc`, `tat_ca`, `limit` (20) | new inbox mail from the last `gio` hours; promotions and social are skipped unless `tat_ca` |
 | `tim` | `q`, `hop`, `limit` (10) | Gmail search syntax |
-| `doc` | `hop`, `id` | read one message; attachments by name only |
+| `doc` | `hop`, `id`, `tu_ky_tu` | read one message; attachments by name only. Text comes in parts of 12,000 characters: when `doc_tiep` is present, send it back as `tu_ky_tu` to get the next part |
 | `nhap-tra-loi` | `hop`, `id`, `noi_dung`, `cc_het`, `file_kem` | save a reply draft in the same thread |
 | `nhap-moi` | `hop`, `toi`, `tieu_de`, `noi_dung`, `cc`, `file_kem` | save a new draft; returns its `id` |
 | `nhap-sua` | `hop`, `id`, `noi_dung`, `tieu_de`, `bo_file_cu`, `file_kem` | replace the text of a plain-text draft; recipients, files and the quoted mail stay. The old draft moves to Trash and the `id` changes |

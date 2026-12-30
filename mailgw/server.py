@@ -25,7 +25,7 @@ READ = {
     "hop": ((), {}, {"kiem": "--kiem"}),
     "moi": ((), {"hop": "--hop", "gio": "--gio", "limit": "--limit"}, {"chua_doc": "--chua-doc", "tat_ca": "--tat-ca"}),
     "tim": (("q",), {"hop": "--hop", "limit": "--limit"}, {}),
-    "doc": (("hop", "id"), {}, {}),
+    "doc": (("hop", "id"), {"tu_ky_tu": "--tu-ky-tu"}, {}),
     "file": (("hop", "id", "so"), {}, {}),
     "cho": (("chieu",), {"hop": "--hop", "ngay": "--ngay"}, {}),
 }

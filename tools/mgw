@@ -21,7 +21,7 @@ from tools import file_mk, xem  # noqa: E402
 HELP = """mgw hop [--kiem]                                   các hộp đã nối (--kiem: đăng nhập thử từng hộp)
 mgw moi [--hop H] [--gio 24] [--chua-doc] [--tat-ca] [--limit N]
 mgw tim "<câu tìm Gmail>" [--hop H] [--limit N]
-mgw doc <hộp> <id>
+mgw doc <hộp> <id> [--tu-ky-tu N]                  mail dài: đọc tiếp từ ký tự N (lệnh in sẵn ở cuối phần trước)
 mgw nhap-tra-loi <hộp> <id> <nội dung | -> [--cc-het] [--kem file]…
 mgw nhap-moi <hộp> <tới> <tiêu đề> <nội dung | -> [--cc A] [--kem file]…
 mgw nhap-sua <hộp> <id nháp> <nội dung | -> [--tieu-de T] [--bo-file-cu] [--kem file]…
@@ -126,7 +126,8 @@ def show(result: dict) -> None:
                 print(f"{label}: {mail[name]}")
         if mail.get("file_kem"):
             print("File kèm: " + ", ".join(f"{i}. {n}" for i, n in enumerate(mail["file_kem"], 1)))
-        print("\n" + mail.get("noi_dung", "") + ("\n[đã cắt bớt, mail dài]" if mail.get("bi_cat") else ""))
+        print("\n" + mail.get("noi_dung", "") + (f"\n[mail dài, còn nữa: mgw doc {mail['hop']} {mail['id']} --tu-ky-tu {mail['doc_tiep']}]" if mail.get("doc_tiep")
+                                                     else "\n[đã cắt bớt, mail dài]" if mail.get("bi_cat") else ""))
     elif "hop" in result and isinstance(result["hop"], list):
         for row in result["hop"]:
             print(f"{row['ten']}\t{row['email']}" + (f"\t{row['ket_noi']}" if "ket_noi" in row else ""))

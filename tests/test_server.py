@@ -78,6 +78,8 @@ class Api(unittest.TestCase):
     def test_doc_va_loi_tham_so(self):
         self.assertEqual(self.call("moi", {"gio": 24, "chua_doc": True})[1]["tong"], 2)
         self.assertEqual(self.call("doc", {"hop": "cong-ty", "id": "11"})[1]["mail"]["noi_dung"], "Chào anh")
+        self.assertEqual(self.call("doc", {"hop": "cong-ty", "id": "11", "tu_ky_tu": 5})[1]["mail"]["noi_dung"], "anh")
+        self.assertEqual(self.call("doc", {"hop": "cong-ty", "id": "11", "tu_ky_tu": -1})[0], 400)
         for cmd, args in (("moi", {"la": 1}), ("moi", {"chua_doc": "co"}), ("moi", {"gio": [1]}), ("tim", {}), ("moi", [1]),
                           ("doc", {"hop": "cong-ty", "id": "1 OR ALL"})):
             self.assertEqual(self.call(cmd, args)[0], 400, (cmd, args))
