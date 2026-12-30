@@ -430,6 +430,33 @@ class MailDoc(unittest.TestCase):
         self.assertTrue(r["mail"].get("an_ma"))
         self.assertNotIn("482913", json.dumps(r))
 
+    def test_doc_mail_dai_theo_tung_phan(self):
+        body = "\n".join(f"dòng {n} của mail dài" for n in range(1500))
+        Fake.mails = {b"11": (raw(body=body), b"23-Dec-2026 01:00:00 +0000", b"")}
+        parts, start = [], []
+        while True:
+            mail = self.call("doc", "a", "11", *start)["mail"]
+            parts.append(mail["noi_dung"])
+            self.assertEqual("doc_tiep" in mail, bool(mail.get("bi_cat")))
+            if "doc_tiep" not in mail:
+                break
+            start = ["--tu-ky-tu", str(mail["doc_tiep"])]
+        self.assertGreater(len(parts), 2)
+        self.assertEqual("".join(parts), body)
+        self.assertEqual(self.call("doc", "a", "11", "--tu-ky-tu", "999999")["mail"]["noi_dung"], "")
+        for bad in ("0", "-5", "1e3", "x"):
+            self.assertEqual(m.run(["doc", "a", "11", "--tu-ky-tu", bad], ACC, NOW, Fake)[0], 400, bad)
+
+    def test_ma_nam_vat_qua_cho_cat_van_bi_an(self):
+        head = ("Mã xác minh của bạn. " + "chữ " * m.MAX_DOC_CHARS)[:m.MAX_DOC_CHARS - 4]
+        Fake.mails = {b"11": (raw(subject="Mã xác minh", body=head + " 482913 " + "y" * 50), b"23-Dec-2026 01:00:00 +0000", b"")}
+        first = self.call("doc", "a", "11")["mail"]
+        rest = self.call("doc", "a", "11", "--tu-ky-tu", str(first["doc_tiep"]))["mail"]
+        both = first["noi_dung"] + rest["noi_dung"]
+        self.assertIn(m.MASK, both)
+        for piece in ("4829", "2913", "482", "913"):
+            self.assertNotIn(piece, both)
+
     def test_khong_che_nham(self):
         for subject, body in [("PR #12", "Please review your code changes"), ("Báo giá", "Tổng 163.000đ ngày 24/12/2026"),
                               ("Hợp đồng 2026", "Mã hợp đồng 12345")]:

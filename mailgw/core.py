@@ -221,6 +221,7 @@ def build_parser() -> _Parser:
     doc = sub.add_parser("doc", add_help=False)
     doc.add_argument("hop", type=_line(40))
     doc.add_argument("id", type=_msgid)
+    doc.add_argument("--tu-ky-tu", type=_positive(999999), default=0)
 
     tra_loi = sub.add_parser("nhap-tra-loi", add_help=False)
     tra_loi.add_argument("hop", type=_line(40))
@@ -682,11 +683,12 @@ def cmd_doc(accounts, args, now, factory) -> dict:
         meta, msg = box.full(args.id)
         row = summary(box, meta, msg)
         row.pop("trich")
-        text = readable(msg)[1]
+        text = readable(msg)[1]  # ẩn mã trên CẢ mail rồi mới cắt: mã nằm vắt qua chỗ cắt vẫn bị ẩn
+        end = args.tu_ky_tu + MAX_DOC_CHARS
         row.update({"toi": header(msg, "To")[:500], "cc": header(msg, "Cc")[:500], "file_kem": attachments(msg),
-                    "noi_dung": text[:MAX_DOC_CHARS]})
-        if len(text) > MAX_DOC_CHARS:
-            row["bi_cat"] = True
+                    "noi_dung": text[args.tu_ky_tu:end]})
+        if len(text) > end:
+            row.update(bi_cat=True, doc_tiep=end)
         return {"mail": row}
     return _with_box(accounts, args, factory, work)
 
